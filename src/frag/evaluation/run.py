@@ -11,8 +11,14 @@ then judge the stored outputs. Each evaluation is a self-contained directory
 - `judgement.jsonl`: one line per query, with a `status` (`ok`, `skipped` or `error`).
 - `images/`: copies of the input and recommended images; all paths in the files are
   relative to the run directory.
-- `summary.json`: completed/total, mean ± std of the final score over the judged
-  queries, and a per-group breakdown.
+- `summary.json`: completed/total, mean ± std and a bootstrap 95% confidence interval
+  of the final score over the judged queries, the rule-based constraint checks, and a
+  per-group breakdown.
+
+Constraint checks (no LLM): did a query return as many items as the agent read from
+the request, and cover every item type the request named? They measure the agent
+against its own reading of the request (its quantifier node), so they don't catch a
+misread request; the judge's completeness score covers that.
 """
 
 import asyncio
@@ -30,7 +36,7 @@ from langchain_core.messages import HumanMessage
 from loguru import logger as log
 from qdrant_client import AsyncQdrantClient
 
-from frag.agent.graph import FashionAgent
+from frag.agent.graph import FashionAgent, uncovered_item_types
 from frag.evaluation.prompts import EVALUATION_PROMPT
 from frag.evaluation.schemas import RecommendationEvaluation
 from frag.messages import build_message
@@ -43,6 +49,9 @@ RESULTS = "results.jsonl"
 JUDGEMENT = "judgement.jsonl"
 SUMMARY = "summary.json"
 IMAGES = "images"
+# bootstrap resamples for the confidence interval; seeded so a summary is reproducible
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 0
 
 
 # --- inputs ---------------------------------------------------------------------------
@@ -178,6 +187,27 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 # --- pass 1: run the agent ------------------------------------------------------------
 
 
+def constraint_checks(state: dict[str, Any]) -> dict[str, Any]:
+    """Rule-based checks of a finished turn against the agent's reading of the request.
+
+    `count_ok`: at least as many items as the agent decided the user asked for.
+    `missing_item_types`: item types the user named that no recommendation's catalogue
+    description names (the agent's own coverage rule, `uncovered_item_types`).
+    """
+    descriptions = state.get("recommended_clothes_descriptions", [])
+    wanted = state.get("num_recommendations", 0)
+    item_types = state.get("requested_item_types", [])
+    missing = uncovered_item_types(item_types, labels=[], texts=descriptions)
+    return {
+        "num_requested": wanted,
+        "num_returned": len(descriptions),
+        "count_ok": len(descriptions) >= wanted,
+        "requested_item_types": item_types,
+        "missing_item_types": missing,
+        "types_ok": not missing,
+    }
+
+
 def _copy_image(source: str, run_dir: Path, name: str) -> str:
     """Copy an image into the run's images folder; return its run-relative path."""
     relative = Path(IMAGES) / f"{name}{Path(source).suffix or '.png'}"
@@ -204,6 +234,7 @@ async def run_query(
         "error": None,
         "recommendations": [],
         "explanation": "",
+        "checks": None,
     }
     agent = FashionAgent(
         llm=resources.llm,
@@ -238,6 +269,7 @@ async def run_query(
                 for i, (path, description) in enumerate(pairs)
             ]
             record["explanation"] = state["recommended_clothes_explanation"]
+            record["checks"] = constraint_checks(state)
             if not record["recommendations"]:
                 record["status"] = "no_recommendations"
     record["seconds"] = round(time.monotonic() - start, 1)
@@ -379,13 +411,39 @@ async def judge_evaluation_outputs(resources: Resources, run_dir: Path) -> None:
 # --- summary --------------------------------------------------------------------------
 
 
+def bootstrap_ci(scores: list[float], level: float = 0.95) -> list[float] | None:
+    """Percentile bootstrap confidence interval of the mean (None below 2 scores)."""
+    if len(scores) < 2:  # noqa: PLR2004  one score has no spread to resample
+        return None
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    samples = rng.choice(scores, size=(BOOTSTRAP_RESAMPLES, len(scores)))
+    tail = (1 - level) / 2 * 100
+    low, high = np.percentile(samples.mean(axis=1), [tail, 100 - tail])
+    return [round(float(low), 2), round(float(high), 2)]
+
+
 def _stats(scores: list[float]) -> dict[str, Any]:
     if not scores:
-        return {"n": 0, "mean": None, "std": None}
+        return {"n": 0, "mean": None, "std": None, "ci95": None}
     return {
         "n": len(scores),
         "mean": round(float(np.mean(scores)), 2),
         "std": round(float(np.std(scores)), 2),
+        "ci95": bootstrap_ci(scores),
+    }
+
+
+def _check_rates(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """How many queries passed each constraint check, out of all queries.
+
+    Failed queries have no checks and count as failing them.
+    """
+    checks = [r.get("checks") or {} for r in results]
+    return {
+        "total": len(results),
+        "count_ok": sum(bool(c.get("count_ok")) for c in checks),
+        "types_ok": sum(bool(c.get("types_ok")) for c in checks),
+        "both_ok": sum(bool(c.get("count_ok") and c.get("types_ok")) for c in checks),
     }
 
 
@@ -413,6 +471,7 @@ def summarise(run_dir: Path) -> dict[str, Any]:
         "judged": len(scored),
         "judge_errors": sum(j["status"] == "error" for j in judgements),
         "score": _stats([j["final_score"] for j in scored]),
+        "checks": _check_rates(results),
         "groups": {
             str(g): {
                 "total": sum(r["group_num"] == g for r in results),
@@ -422,6 +481,7 @@ def summarise(run_dir: Path) -> dict[str, Any]:
                 "score": _stats(
                     [j["final_score"] for j in scored if j["group_num"] == g]
                 ),
+                "checks": _check_rates([r for r in results if r["group_num"] == g]),
             }
             for g in groups
         },
@@ -441,7 +501,7 @@ def log_summary(summary: dict[str, Any], run_dir: Path) -> None:
     )
     log.info(
         "Completed {}/{} queries {}; judged {} ({} judge errors); "
-        "score {} ± {} over the judged queries.",
+        "score {} ± {} (95% CI {}) over the judged queries.",
         summary["completed"],
         summary["total"],
         summary["run_status"],
@@ -449,6 +509,17 @@ def log_summary(summary: dict[str, Any], run_dir: Path) -> None:
         summary["judge_errors"],
         score["mean"],
         score["std"],
+        score["ci95"],
+    )
+    checks = summary["checks"]
+    log.info(
+        "Constraint checks: count {}/{}, item types {}/{}, both {}/{}.",
+        checks["count_ok"],
+        checks["total"],
+        checks["types_ok"],
+        checks["total"],
+        checks["both_ok"],
+        checks["total"],
     )
     for group, g in summary["groups"].items():
         log.info(

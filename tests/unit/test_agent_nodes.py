@@ -230,6 +230,8 @@ async def test_recommender_saves_item_image_and_description(make_agent, monkeypa
     _use_agent(monkeypatch, choices={"jeans": [101]})
     update = await _recommend(make_agent(), "jeans")
     (path,) = update["recommended_clothes_image_paths"]
+    # cached under the item id, so each item is stored once and can be restored
+    assert Path(path).name == "101.png"
     assert Path(path).read_bytes() == FIXTURE_IMAGE.read_bytes()
     assert update["recommended_clothes_descriptions"] == [FAKE_ITEMS[101][1]]
 

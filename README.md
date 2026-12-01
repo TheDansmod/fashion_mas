@@ -185,14 +185,20 @@ return empty or invalid structured output.
 `frag eval` runs the agent over 60 curated queries in four groups (*goes well with X*,
 *same item, different style*, *looks good on me*, *aesthetic from an image*), then has
 an LLM judge score each answer for **visual grounding**, **item suitability** and
-**completeness**. Each run writes a self-contained directory
+**completeness** (rubric-based LLM-as-a-judge in the style of G-Eval: the judge writes
+its one-sentence assessment of each criterion before the score). Rule-based
+**constraint checks** run next to the judge, with no LLM: did the answer return as many
+items as the agent read from the request, and cover every item type the request
+named? (They check the agent against its own reading of the request; the judge's
+completeness score catches a misread request.) Each run writes a self-contained directory
 `data/evaluation_runs/<UTC time>/`:
 
 ```
 config.json       models, embedding backend, collection size, git commit
 results.jsonl     one line per query, with status ok | no_recommendations | error
 judgement.jsonl   one line per judged query
-summary.json      completed/total and mean ± std, overall and per group
+summary.json      completed/total, mean ± std with a bootstrap 95% CI, and the
+                  constraint-check pass counts, overall and per group
 images/           copies of every input and recommended image
 ```
 

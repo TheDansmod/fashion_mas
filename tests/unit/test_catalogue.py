@@ -17,6 +17,7 @@ from tests.fakes import (
 from tests.fakes import (
     FAKE_ITEMS,
     FIXTURE_IMAGE,
+    ORPHAN_CATEGORY,
     ORPHAN_ID,
     FakeS3,
     build_fake_catalogue,
@@ -72,6 +73,20 @@ async def test_vector_search_filters_by_category(qdrant):
 
 async def test_catalogue_categories_come_from_metadata(catalogue):
     assert catalogue.categories == sorted({c for c, _ in FAKE_ITEMS.values()})
+
+
+async def test_vector_db_categories_scan_the_collection(qdrant):
+    expected = {c for c, _ in FAKE_ITEMS.values()} | {ORPHAN_CATEGORY}
+    assert await fake_connector(qdrant).categories() == expected
+
+
+async def test_catalogue_offers_only_categories_with_vectors(qdrant):
+    # regression: the Nova collection holds ~10k of the 260k items, and the LLM was
+    # offered categories (shoes, bags) whose searches could only come back empty
+    catalogue = build_fake_catalogue(
+        qdrant, indexed_categories={"JEANS", "NOT IN METADATA"}
+    )
+    assert catalogue.categories == ["JEANS"]
 
 
 async def test_catalogue_search_returns_items_and_skips_ids_without_metadata(catalogue):

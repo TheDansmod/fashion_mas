@@ -334,7 +334,9 @@ def fake_connector(
 
 
 def build_fake_catalogue(
-    client: AsyncQdrantClient, s3: FakeS3 | None = None
+    client: AsyncQdrantClient,
+    s3: FakeS3 | None = None,
+    indexed_categories: set[str] | None = None,
 ) -> Catalogue:
     metadata = {
         i: {CATEGORY: cat, DESCRIPTION: desc, PRICE: 10.0}
@@ -345,4 +347,6 @@ def build_fake_catalogue(
         CATALOGUE_SETTINGS.image_key_template,
         s3 or FakeS3(),
     )
-    return Catalogue(metadata, store, FakeEmbedder(), fake_connector(client))
+    return Catalogue(
+        metadata, store, FakeEmbedder(), fake_connector(client), indexed_categories
+    )

@@ -73,12 +73,27 @@ def missing_item_types(response: RequiredClothes, requested: list[str]) -> list[
     An item covers a type if it is labelled with it, or if its description names it
     (a model may label loafers "shoes" while the user asked for "loafers").
     """
-    labels = {_normalise_type(item.item_type) for item in response.items}
-    text = " ".join(item.description for item in response.items).lower()
+    return uncovered_item_types(
+        requested,
+        labels=[item.item_type for item in response.items],
+        texts=[item.description for item in response.items],
+    )
+
+
+def uncovered_item_types(
+    requested: list[str], labels: list[str], texts: list[str]
+) -> list[str]:
+    """Requested item types that no label equals and no text names.
+
+    Shared by the modifier's check and the evaluation's constraint check, so both
+    use one definition of "covered".
+    """
+    normalised = {_normalise_type(label) for label in labels}
+    text = " ".join(texts).lower()
     return [
         t
         for t in requested
-        if _normalise_type(t) not in labels
+        if _normalise_type(t) not in normalised
         and not re.search(rf"\b{re.escape(_normalise_type(t))}", text)
     ]
 
@@ -165,13 +180,37 @@ def _request_parts(state: AgentState) -> list[str | Path]:
     return parts
 
 
-def save_image_b64(folder: str, image_b64: str) -> str:
-    """Write a base64-encoded PNG to a uniquely named file in `folder`."""
-    directory = Path(folder)
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{uuid.uuid4()}.png"
-    path.write_bytes(base64.b64decode(image_b64))
+def cached_image_path(folder: str, item_id: int) -> Path:
+    """Where a catalogue item's image is cached: `<folder>/<item id>.png`.
+
+    The file name is the item id, so the cache holds each item at most once and a
+    missing file can be fetched again from the catalogue (`_restore_image`).
+    """
+    return Path(folder) / f"{item_id}.png"
+
+
+def cache_item_image(folder: str, item_id: int, image_b64: str) -> str:
+    """Write a catalogue item's base64-encoded PNG to its cache path."""
+    path = cached_image_path(folder, item_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # write then rename, so concurrent sessions never read a half-written file
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    tmp.write_bytes(base64.b64decode(image_b64))
+    tmp.replace(path)
     return str(path)
+
+
+def _missing_cached_item_id(path: str, folder: str) -> int | None:
+    """The item id of a cache path (see `cached_image_path`) whose file is gone.
+
+    None if the file exists or the path is not in the cache.
+    """
+    file = Path(path)
+    if file.exists() or file.parent.resolve() != Path(folder).resolve():
+        return None
+    if file.suffix != ".png" or not file.stem.isdigit():
+        return None
+    return int(file.stem)
 
 
 def draw_graph(graph: CompiledStateGraph, path: str) -> None:
@@ -203,6 +242,24 @@ class FashionAgent:
         self._tools = tools
         self._settings = settings
         self._graph = self._build_graph(checkpointer)
+
+    async def _restore_image(self, path: str) -> str:
+        """Re-fetch a cached recommendation image whose file has gone.
+
+        A checkpointed thread can outlive its image cache (a new container or
+        instance, or a cleared `temp_dir`). Cached files are named by item id, so
+        they can be fetched again from the catalogue. Any other path is returned
+        unchanged.
+        """
+        item_id = _missing_cached_item_id(path, self._settings.temp_dir)
+        if item_id is None:
+            return path
+        item = await self._tools.get_item(item_id)
+        if item is None:
+            log.warning("Cannot restore image {}: not in the catalogue.", path)
+            return path
+        log.info("Restored cached image {} from the catalogue.", path)
+        return cache_item_image(self._settings.temp_dir, item.id, item.image_b64)
 
     # --- nodes ------------------------------------------------------------------
 
@@ -279,13 +336,18 @@ class FashionAgent:
                     num_previous,
                 )
                 continue
+            # images from earlier turns may have to be fetched again (resumed threads)
             if idx < num_inputs:
-                images.append(state.input_images_path[idx])
+                images.append(await self._restore_image(state.input_images_path[idx]))
                 # described again: this request may need a different aspect of it
                 descriptions.append("")
             else:
                 rec = idx - num_inputs
-                images.append(state.recommended_clothes_image_paths[rec])
+                images.append(
+                    await self._restore_image(
+                        state.recommended_clothes_image_paths[rec]
+                    )
+                )
                 # catalogue descriptions include details that aren't visible
                 # (e.g. material), so they are kept
                 descriptions.append(state.recommended_clothes_descriptions[rec])
@@ -466,7 +528,9 @@ class FashionAgent:
             if item.description in descriptions:
                 log.debug("Skipping item {}: same product as an earlier one.", item_id)
                 continue
-            paths.append(save_image_b64(self._settings.temp_dir, item.image_b64))
+            paths.append(
+                cache_item_image(self._settings.temp_dir, item.id, item.image_b64)
+            )
             descriptions.append(item.description)
         log.debug("Recommended items: {}", descriptions)
         return {
