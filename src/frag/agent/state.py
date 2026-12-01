@@ -31,7 +31,9 @@ class AgentState(BaseModel):
             written by the LLM for this request.
         required_clothes_descriptions: One description per item to search for.
         recommended_clothes_descriptions: Catalogue descriptions of the items found.
-        recommended_clothes_image_paths: Local copies of the images of those items.
+        recommended_clothes_image_paths: Cached copies of the images of those items,
+            `<agent.temp_dir>/<item id>.png`; fetched again from the catalogue
+            if a later turn needs one that is gone.
         recommended_clothes_explanation: Why the items fit the request.
         num_times_critiqued: How many times the critique node rejected the
             recommendations in this turn; capped by `agent.max_num_critiques`.

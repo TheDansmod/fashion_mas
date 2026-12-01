@@ -2,7 +2,7 @@
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -40,16 +40,25 @@ class Catalogue:
         store: S3ImageStore,
         embedder: Embedder,
         vector_db: QdrantConnector,
+        indexed_categories: Iterable[str] | None = None,
     ) -> None:
-        """Wire the parts together; `open_catalogue` is the usual way to build one."""
+        """Wire the parts together; `open_catalogue` is the usual way to build one.
+
+        `indexed_categories` are the categories present in the vector collection
+        (`QdrantConnector.categories`). The offered categories are those that have
+        both metadata and vectors, so the LLM is never offered a category whose
+        searches can only come back empty. None means use the metadata alone.
+        """
         self._metadata = metadata
         self._store = store
         self._embedder = embedder
         self._vector_db = vector_db
-        # derived from the metadata, so a catalogue subset never offers empty categories
-        self.categories: list[str] = sorted(
-            {m[CATEGORY] for m in metadata.values() if isinstance(m.get(CATEGORY), str)}
-        )
+        categories = {
+            m[CATEGORY] for m in metadata.values() if isinstance(m.get(CATEGORY), str)
+        }
+        if indexed_categories is not None:
+            categories &= set(indexed_categories)
+        self.categories: list[str] = sorted(categories)
 
     def __len__(self) -> int:
         """Number of items with metadata."""
@@ -130,7 +139,9 @@ async def open_catalogue(settings: Settings) -> AsyncIterator[Catalogue]:
             settings.catalogue.image_key_template,
             s3_client,
         )
-        catalogue = Catalogue(metadata, store, embedder, vector_db)
+        catalogue = Catalogue(
+            metadata, store, embedder, vector_db, await vector_db.categories()
+        )
         log.info(
             "catalogue ready: {} items, {} categories, collection {} ({})",
             len(catalogue),

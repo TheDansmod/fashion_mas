@@ -1,4 +1,9 @@
-"""Schema for the LLM-as-a-judge scores."""
+"""Schema for the LLM-as-a-judge scores.
+
+Each explanation comes before its score: structured output is generated in field
+order, so the judge reasons first and then scores (as in G-Eval), rather than
+justifying a number it has already committed to.
+"""
 
 from pydantic import BaseModel, Field
 
@@ -6,6 +11,13 @@ from pydantic import BaseModel, Field
 class RecommendationEvaluation(BaseModel):
     """Class to evaluate the provided recommendations on various metrics."""
 
+    visual_grounding_explanation: str = Field(
+        ...,
+        description=(
+            "A single sentence on whether the recommendations reflect the uploaded "
+            "image(s), written before the score."
+        ),
+    )
     visual_grounding_score: int = Field(
         ...,
         ge=0,
@@ -17,11 +29,11 @@ class RecommendationEvaluation(BaseModel):
             "grounding."
         ),
     )
-    visual_grounding_explanation: str = Field(
+    item_suitability_explanation: str = Field(
         ...,
         description=(
-            "A single sentence explanation justifying or explaining the score given"
-            " for visual grounding."
+            "A single sentence on how well each recommended item suits its use "
+            "case, written before the score."
         ),
     )
     item_suitability_score: int = Field(
@@ -34,11 +46,11 @@ class RecommendationEvaluation(BaseModel):
             "justified in their inclusion."
         ),
     )
-    item_suitability_explanation: str = Field(
+    completeness_coverage_explanation: str = Field(
         ...,
         description=(
-            "A single sentence explanation justifying or explaining the score given"
-            " for item suitability."
+            "A single sentence on whether the response covers the full scope of the "
+            "request, written before the score."
         ),
     )
     completeness_coverage_score: int = Field(
@@ -50,12 +62,5 @@ class RecommendationEvaluation(BaseModel):
             " address the full scope of the request. 1, if major aspects of the "
             "request are unaddressed. 10, if every element of the request is "
             "covered."
-        ),
-    )
-    completeness_coverage_explanation: str = Field(
-        ...,
-        description=(
-            "A single sentence explanation justifying or explaining the score given"
-            " for completeness and coverage."
         ),
     )

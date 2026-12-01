@@ -49,6 +49,33 @@ class QdrantConnector:
             raise ValueError(msg)
         log.debug("connected to qdrant collection {}", self._collection)
 
+    async def categories(self) -> set[str]:
+        """The distinct categories of the collection's points.
+
+        A scan of one payload field (no vectors): one request per 10,000 points. The
+        collection can be a subset of the catalogue metadata (the Nova collection
+        holds ~10k of the 260k items), so this is what search can actually find.
+        """
+        found: set[str] = set()
+        offset = None
+        while True:
+            points, offset = await self._client.scroll(
+                self._collection,
+                limit=10_000,
+                offset=offset,
+                with_payload=[self._category_key],
+                with_vectors=False,
+            )
+            found.update(
+                category
+                for p in points
+                if isinstance(
+                    category := (p.payload or {}).get(self._category_key), str
+                )
+            )
+            if offset is None:
+                return found
+
     async def search(
         self, vector: list[float], categories: list[str], k: int
     ) -> list[tuple[int, float]]:

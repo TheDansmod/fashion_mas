@@ -177,7 +177,8 @@ class AgentSettings(_Section):
     num_recommendation_attempts: int = 3
     # how many times the critique node may send the recommendations back
     max_num_critiques: int = 3
-    # recommended catalogue images are written here (unique file names)
+    # recommended catalogue images are cached here as <item id>.png (at most one file
+    # per item; a missing file is fetched again from the catalogue when needed)
     temp_dir: str = "data/temp_images"
     # if set, the compiled graph is drawn here (uses the mermaid.ink web API)
     draw_graph_path: str | None = None

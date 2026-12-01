@@ -84,7 +84,18 @@ async def test_a_run_is_self_contained_and_judged(resources):
     summary = json.loads((run_dir / evaluation.SUMMARY).read_text())
     assert (summary["completed"], summary["total"], summary["judged"]) == (2, 2, 2)
     assert summary["score"]["n"] == 2
+    low, high = summary["score"]["ci95"]
+    assert low <= summary["score"]["mean"] <= high
     assert set(summary["groups"]) == {"1", "2"}
+    # every result carries the rule-based checks; the summary counts them
+    assert all(r["checks"]["num_returned"] for r in results)
+    assert summary["checks"]["total"] == 2
+    assert set(summary["groups"]["1"]["checks"]) == {
+        "total",
+        "count_ok",
+        "types_ok",
+        "both_ok",
+    }
 
 
 async def test_failures_are_counted_not_dropped(resources, monkeypatch):
@@ -161,3 +172,43 @@ async def test_the_judge_can_be_a_different_llm(resources):
     # only the judge model was asked to judge
     assert [name for name, _ in judge.calls] == ["RecommendationEvaluation"]
     assert "RecommendationEvaluation" not in [n for n, _ in resources.llm.calls]
+
+
+# --- rule-based checks and statistics -------------------------------------------------
+
+
+def test_constraint_checks_compare_against_the_agents_reading():
+    state = {
+        "num_recommendations": 2,
+        "requested_item_types": ["pants", "shoes"],
+        "recommended_clothes_descriptions": ["Slim black wool pants."],
+    }
+    checks = evaluation.constraint_checks(state)
+    assert (checks["count_ok"], checks["types_ok"]) == (False, False)
+    assert checks["missing_item_types"] == ["shoes"]
+
+    state["recommended_clothes_descriptions"].append("Brown leather shoes.")
+    checks = evaluation.constraint_checks(state)
+    assert (checks["count_ok"], checks["types_ok"]) == (True, True)
+
+
+def test_failed_queries_fail_the_checks():
+    results = [
+        {"checks": {"count_ok": True, "types_ok": True}},
+        {"checks": {"count_ok": True, "types_ok": False}},
+        {"checks": None},  # an error or a run without recommendations
+    ]
+    assert evaluation._check_rates(results) == {
+        "total": 3,
+        "count_ok": 2,
+        "types_ok": 1,
+        "both_ok": 1,
+    }
+
+
+def test_bootstrap_ci_is_reproducible_and_brackets_the_mean():
+    scores = [6.0, 7.5, 8.0, 9.0, 5.5, 8.5]
+    ci = evaluation.bootstrap_ci(scores)
+    assert ci == evaluation.bootstrap_ci(scores)  # seeded
+    assert ci[0] < sum(scores) / len(scores) < ci[1]
+    assert evaluation.bootstrap_ci([7.0]) is None

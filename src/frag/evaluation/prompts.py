@@ -1,7 +1,7 @@
 """Prompt for the LLM-as-a-judge evaluation."""
 
 EVALUATION_PROMPT = """\
-You are an expert fashion assistant. Your role is to judge how well some recommendations meet the user requirements. You are provided with the user's uploaded images (if any) and the user request. You are also provided with the recommendation images and the recommendation image descriptions. Your task is to provide an integer rating out of 10 for each of the following criteria along with a single sentence explanation / justification for each rating that you have given:
+You are an expert fashion assistant. Your role is to judge how well some recommendations meet the user requirements. You are provided with the user's uploaded images (if any) and the user request. You are also provided with the recommendation images and the recommendation image descriptions. Your task is to rate each of the following criteria with an integer out of 10. For each criterion, first write a single sentence assessing it against the checks below, then give the score that follows from that assessment:
 1. visual grounding: do the recommendations demonstrably reflect what is present in the uploaded image (if any)?
   What to check:
     - for "items that go well with X": do recommended colours and silhouettes complement the uploaded item?

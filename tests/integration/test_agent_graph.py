@@ -53,6 +53,23 @@ async def test_image_turn_then_follow_up(make_agent, monkeypatch):
     assert turn_two.count("CriticalEvaluation") == 2
 
 
+async def test_follow_up_restores_a_cleared_image_cache(make_agent, monkeypatch):
+    # a resumed thread on a new container: the checkpoint survives, the cache doesn't
+    monkeypatch.setattr("frag.agent.graph.create_agent", make_create_agent())
+    llm = ChatMockLLM(relevant_image_indexes=(1,), critic_satisfied=True)
+    agent = make_agent(llm=llm)
+    first = await agent.run_turn("Three summer items", [], "resumed")
+    paths = first["recommended_clothes_image_paths"]
+    for path in paths:
+        Path(path).unlink()
+
+    second = await agent.run_turn("Show these in red", [], "resumed")
+    # index 1 is the second recommendation (no uploads), fetched again by its id
+    (picked,) = second["input_images_path"]
+    assert picked == paths[1]
+    assert Path(picked).read_bytes() == FIXTURE_IMAGE.read_bytes()
+
+
 @pytest.mark.usefixtures("mocked_create_agent")
 async def test_text_only_turn_skips_vision(make_agent):
     llm = ChatMockLLM(critic_satisfied=True)
