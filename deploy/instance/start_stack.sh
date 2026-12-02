@@ -20,6 +20,10 @@ mkdir -p "${FRAG_DATA_DIR}/qdrant"
 # the app (uid 10001 in the image) touches the activity marker here
 install -d -m 0755 -o 10001 -g 10001 "$FRAG_RUN_DIR"
 
+# the image tag is `latest`: pick up a newer push on every start (best effort, so a
+# start still works offline from the images already on the disk)
+compose pull --quiet mcp app || log "could not pull the newest image; using the local one"
+
 compose up -d qdrant
 bash "${FRAG_HOME}/deploy/instance/restore_qdrant.sh"
 # --wait: return once every service is healthy (or fail)

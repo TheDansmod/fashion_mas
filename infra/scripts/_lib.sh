@@ -23,7 +23,7 @@ CFN_DIR="${INFRA_DIR}/cloudformation"
 # Layers in deployment order. edge precedes compute because the instance needs the
 # KeyValueStore ARN and the CloudFront domain (CHAINLIT_URL); wake precedes edge because
 # CloudFront routes /__wake to it; guard needs the instance, so it is last.
-LAYERS=(storage auth ops network ecr iam wake edge compute guard)
+LAYERS=(storage auth ops network ecr iam wake edge compute guard cicd)
 
 die() { echo "error: $*" >&2; exit 1; }
 info() { echo "==> $*" >&2; }
