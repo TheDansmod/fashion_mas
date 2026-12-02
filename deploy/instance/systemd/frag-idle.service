@@ -1,4 +1,4 @@
-# On-demand mode only: stop the instance when the demo is idle (see idle_check.sh).
+# Both modes (the script exits at once in always-on mode): stop the instance when the demo is idle (see idle_check.sh).
 [Unit]
 Description=FRAG idle shutdown check
 After=frag-kvs.service

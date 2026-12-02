@@ -1,4 +1,4 @@
-# On-demand mode only: run the idle check every 5 minutes.
+# Both modes (the script exits at once in always-on mode): run the idle check every 5 minutes.
 [Unit]
 Description=FRAG idle shutdown check, every 5 minutes
 

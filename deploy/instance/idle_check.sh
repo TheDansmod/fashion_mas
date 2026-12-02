@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # On-demand mode: stop the instance when the demo is idle (run every 5 min by
-# frag-idle.timer).
+# frag-idle.timer, which is installed in both modes; in always-on mode this script
+# does nothing).
 #
 # Stops when the instance is past its grace period AND either
 #   - the activity marker (touched by the app on every chat start, resume and
@@ -18,7 +19,30 @@ source "$(dirname "$0")/_common.sh"
 IDLE_MINUTES="${IDLE_MINUTES:-30}"
 MAX_AWAKE_HOURS="${MAX_AWAKE_HOURS:-3}"
 GRACE_MINUTES="${GRACE_MINUTES:-15}"
+DEPLOYMENT_MODE="${DEPLOYMENT_MODE:-on-demand}"
 MARKER="${FRAG_RUN_DIR}/last_activity"
+
+# The mode and the limits are SSM parameters (written by the compute stack), read at
+# every run, so `deploy.sh compute DeploymentMode=always-on` takes effect within five
+# minutes with no restart. If SSM can't be read, the values above are used.
+if [[ -n "${FRAG_ENV:-}" && -z "${FRAG_SKIP_SSM:-}" ]]; then
+  while IFS=$'\t' read -r name value; do
+    case "${name##*/}" in
+      DEPLOYMENT_MODE) DEPLOYMENT_MODE="$value" ;;
+      IDLE_MINUTES) IDLE_MINUTES="$value" ;;
+      MAX_AWAKE_HOURS) MAX_AWAKE_HOURS="$value" ;;
+      *) ;;
+    esac
+  done < <(aws ssm get-parameters \
+    --names "/frag/${FRAG_ENV}/DEPLOYMENT_MODE" "/frag/${FRAG_ENV}/IDLE_MINUTES" \
+    "/frag/${FRAG_ENV}/MAX_AWAKE_HOURS" \
+    --query 'Parameters[].[Name,Value]' --output text 2>/dev/null || true)
+fi
+
+if [[ "$DEPLOYMENT_MODE" == always-on ]]; then
+  echo "always-on: not stopping"
+  exit 0
+fi
 
 now="${FRAG_NOW:-$(date +%s)}"
 uptime_s="${FRAG_UPTIME_SECONDS:-$(cut -d. -f1 /proc/uptime)}"
