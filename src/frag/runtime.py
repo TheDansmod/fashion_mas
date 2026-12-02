@@ -20,6 +20,7 @@ from frag.settings import Settings
 from frag.tools.base import ToolsClient
 from frag.tools.local import LocalToolsClient
 from frag.tools.mcp_client import MCPToolsClient
+from frag.usage import UsageLimiter, build_usage_limiter
 
 Role = Literal["agent", "eval", "mcp"]
 
@@ -35,6 +36,8 @@ class Resources:
     checkpointer: BaseCheckpointSaver | None = None
     tools: ToolsClient | None = None
     catalogue: Catalogue | None = None
+    # role "agent" only, and only when USAGE_LIMITS__DYNAMODB_TABLE is set
+    usage_limiter: UsageLimiter | None = None
 
 
 def build_tools_client(settings: Settings, catalogue: Catalogue | None) -> ToolsClient:
@@ -53,7 +56,7 @@ async def open_resources(settings: Settings, role: Role) -> AsyncIterator[Resour
 
     - "mcp": only the catalogue (the server process serves the tools).
     - "agent": LLM, the configured checkpointer, tools (local tools also open the
-      catalogue in-process).
+      catalogue in-process), and the message caps if a usage table is set.
     - "eval": like "agent" but with an in-memory checkpointer, since evaluation runs
       need no persistence and must not share a SQLite file with the app.
     """
@@ -89,4 +92,9 @@ async def open_resources(settings: Settings, role: Role) -> AsyncIterator[Resour
                 checkpointer=checkpointer,
                 tools=build_tools_client(settings, catalogue),
                 catalogue=catalogue,
+                usage_limiter=(
+                    build_usage_limiter(settings.usage_limits, settings.aws_region)
+                    if role == "agent"
+                    else None
+                ),
             )

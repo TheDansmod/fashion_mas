@@ -1,0 +1,129 @@
+# The deployed stack (one EC2 instance): qdrant -> mcp -> app.
+#
+#   FRAG_IMAGE=<ecr-repo>:<tag> docker compose -f compose.prod.yaml up -d
+#
+# Only the app's port 8000 is published; the instance security group lets only
+# CloudFront reach it. Qdrant is published on the instance's loopback only, for the
+# first-boot snapshot restore (deploy/instance/restore_qdrant.sh). The MCP server is
+# reachable only inside the compose network.
+#
+# Variables (all have defaults for the instance; see deploy/instance/):
+#   FRAG_IMAGE           the app image (one image, two entry points)
+#   FRAG_ENV_FILE        env file written by bootstrap_env.sh from SSM (secrets + config)
+#   FRAG_DATA_DIR        EBS-backed directory for Qdrant's storage
+#   FRAG_RUN_DIR         host directory for the activity marker (on-demand mode)
+#   FRAG_LOG_DRIVER      awslogs on AWS; compose.local.yaml switches it for a laptop
+#   FRAG_LOG_GROUP, AWS_REGION   the CloudWatch log group (ops.yaml) and region
+#   FRAG_QDRANT_PORT     Qdrant's loopback port on the host (default 6333)
+#
+# Memory: a t4g.small has 2 GiB plus the swap that user data adds; the limits keep one
+# service from starving the others.
+
+x-logging: &logging
+  driver: ${FRAG_LOG_DRIVER:-awslogs}
+  options:
+    awslogs-region: ${AWS_REGION:-us-east-1}
+    awslogs-group: ${FRAG_LOG_GROUP:-/frag/dev/app}
+    tag: "{{.Name}}"
+
+x-app-env: &app-env
+  APP_ENV: production
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+  EMBEDDING__BACKEND: nova
+  LLM__PROVIDER: bedrock
+  VECTOR_DB__URL: http://qdrant:6333
+  # REST: simpler inside the compose network, and the index is small
+  VECTOR_DB__PREFER_GRPC: "false"
+  CHECKPOINTER__BACKEND: dynamodb
+  TOOLS__MODE: mcp
+  TOOLS__MCP_URL: http://mcp:9000/mcp
+  AGENT__TEMP_DIR: /var/lib/frag/temp_images
+  TOKEN_USAGE_CSV: ""
+  # LangSmith traces carry every base64 image; keep tracing off in the deployment
+  LANGSMITH_TRACING: "false"
+
+services:
+  qdrant:
+    image: docker.io/qdrant/qdrant:v1.17   # pinned by tag (minor version), as in compose.yaml
+    restart: unless-stopped
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    ports:
+      # loopback only: snapshot restore from the host (another port on a laptop that
+      # already runs the dev Qdrant)
+      - "127.0.0.1:${FRAG_QDRANT_PORT:-6333}:6333"
+    volumes:
+      - ${FRAG_DATA_DIR:-/var/lib/frag}/qdrant:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 5s bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # ~300 MB with the 10k-point Nova collection loaded
+    mem_limit: 512m
+    logging: *logging
+
+  mcp:
+    image: ${FRAG_IMAGE:?set FRAG_IMAGE to the app image}
+    command: ["frag", "mcp"]
+    restart: unless-stopped
+    env_file:
+      - ${FRAG_ENV_FILE:-/etc/frag/frag.env}
+    environment:
+      <<: *app-env
+      TOOLS__MCP_HOST: 0.0.0.0
+      TOOLS__MCP_PORT: "9000"
+      FASTMCP_ENABLE_RICH_TRACEBACKS: "false"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:9000/health', timeout=4)"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      # loading the catalogue metadata from S3 takes a while on first start
+      start_period: 120s
+    # the 260k-row catalogue metadata lives here (~520 MB measured at idle)
+    mem_limit: 768m
+    logging: *logging
+
+  app:
+    image: ${FRAG_IMAGE:?set FRAG_IMAGE to the app image}
+    restart: unless-stopped
+    env_file:
+      - ${FRAG_ENV_FILE:-/etc/frag/frag.env}
+    environment:
+      <<: *app-env
+      ACTIVITY_MARKER_PATH: /run/frag/last_activity
+    ports:
+      - "8000:8000"
+    volumes:
+      - temp-images:/var/lib/frag/temp_images
+      # the host's idle timer reads the marker (on-demand mode); the directory must be
+      # writable by uid 10001 (user data creates it)
+      - ${FRAG_RUN_DIR:-/run/frag}:/run/frag
+    depends_on:
+      mcp:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/', timeout=4)"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    # ~240 MB at idle; each chat turn holds its images in memory
+    mem_limit: 768m
+    logging: *logging
+
+volumes:
+  # the recommendation-image cache: items are re-fetched from S3 if it is lost
+  temp-images:

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
@@ -459,7 +460,23 @@ class FashionAgent:
         The chosen id (structured, or mentioned in a prose answer) must be one that
         `semantic_search` returned in this conversation; otherwise the agent is
         corrected once, and the item is skipped if the second answer is invalid too.
+        Any error (a model or tool failure) also skips the item: the other items of
+        the turn are still recommended.
         """
+        try:
+            return await self._match_item_attempts(agent, description, config)
+        except Exception:  # noqa: BLE001  one item's failure must not fail the turn
+            log.opt(exception=True).warning(
+                "Skipping item {!r}: matching failed.", description
+            )
+            return None
+
+    async def _match_item_attempts(
+        self,
+        agent: CompiledStateGraph,
+        description: str,
+        config: RunnableConfig,
+    ) -> int | None:
         messages: list[BaseMessage] | str = MATCH_CLOTHES_PROMPT.format(
             item_description=description
         )
@@ -494,6 +511,18 @@ class FashionAgent:
             model=self._model,
             tools=await self._tools.get_llm_tools(),
             response_format=MatchedImageId,
+            # every search adds up to MAX_SEARCH_MATCHES images to this agent's
+            # conversation; uncapped, a hard request (few matches) kept searching until
+            # Bedrock rejected the request (at most 100 images) after ~250k tokens.
+            # Searches past the cap are refused with an error message, and the model
+            # answers from what it has already seen.
+            middleware=[
+                ToolCallLimitMiddleware(
+                    tool_name="semantic_search",
+                    run_limit=self._settings.max_searches_per_item,
+                    exit_behavior="continue",
+                )
+            ],
             # don't inherit the graph's checkpointer: this inner agent's messages hold
             # the base64 images of every search, which are only needed within this
             # node and exceed DynamoDB's 400 KB item limit

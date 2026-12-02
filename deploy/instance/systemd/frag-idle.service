@@ -1,0 +1,8 @@
+# On-demand mode only: stop the instance when the demo is idle (see idle_check.sh).
+[Unit]
+Description=FRAG idle shutdown check
+After=frag-kvs.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /opt/frag/deploy/instance/idle_check.sh

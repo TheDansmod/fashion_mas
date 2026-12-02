@@ -1,0 +1,18 @@
+# The compose stack: env file from SSM, qdrant, first-boot restore, mcp, app.
+# Installed by the compute stack's user data, in both deployment modes.
+[Unit]
+Description=FRAG compose stack
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/bash /opt/frag/deploy/instance/start_stack.sh
+ExecStop=/usr/bin/docker compose -f /opt/frag/compose.prod.yaml stop
+# first boot downloads and restores the ~1 GB snapshot
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target

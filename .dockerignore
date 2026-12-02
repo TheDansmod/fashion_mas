@@ -1,0 +1,14 @@
+# Allow-list: the image needs only these (see Dockerfile). Everything else, including
+# secrets (.env*), data/, logs/, reports/, .venv/ and .git/, never reaches the build.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!app.py
+!deploy/chainlit/
+
+# never, even inside an allowed folder
+**/__pycache__
+**/*.py[oc]
+**/.env*
