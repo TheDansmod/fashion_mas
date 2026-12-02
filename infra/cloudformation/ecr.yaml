@@ -1,0 +1,39 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FRAG container registry: one repository for the app image (one image, two entry
+  points: Chainlit and the MCP server). Only the last five images are kept. Images
+  can be rebuilt, so deleting the stack deletes the repository.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z][a-z0-9-]*"
+
+Resources:
+  AppRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RepositoryName: !Sub frag-${EnvName}/app
+      ImageTagMutability: MUTABLE
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"keep the last 5 images",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},
+          "action":{"type":"expire"}}]}
+
+Outputs:
+  AppRepositoryUri:
+    Description: FRAG_IMAGE is <this>:<tag>
+    Value: !GetAtt AppRepository.RepositoryUri
+    Export:
+      Name: !Sub frag-${EnvName}-app-repository-uri
+  AppRepositoryArn:
+    Value: !GetAtt AppRepository.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-app-repository-arn

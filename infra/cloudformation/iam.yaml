@@ -1,0 +1,170 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FRAG instance role (least privilege): Bedrock for the two chat models and Nova
+  embeddings, S3 and DynamoDB on FRAG's own buckets and tables, ECR pull, SSM
+  parameters under /frag/<env>/, CloudWatch Logs, and Session Manager. The CloudFront
+  KeyValueStore permission is attached by edge.yaml (the store lives there).
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  ChatModelProfiles:
+    Type: CommaDelimitedList
+    Default: "us.anthropic.claude-haiku-4-5-20251001-v1:0,us.amazon.nova-lite-v1:0"
+    Description: Inference profile ids the app may call.
+  ChatModelFoundationArns:
+    Type: CommaDelimitedList
+    Default: >-
+      arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0,
+      arn:aws:bedrock:us-east-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0,
+      arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0,
+      arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0,
+      arn:aws:bedrock:us-east-2::foundation-model/amazon.nova-lite-v1:0,
+      arn:aws:bedrock:us-west-2::foundation-model/amazon.nova-lite-v1:0
+    Description: >-
+      The foundation models behind those profiles, in every region they route to
+      (from `aws bedrock get-inference-profile`; AccessDenied naming another region
+      means one is missing).
+  EmbeddingModelId:
+    Type: String
+    Default: amazon.nova-2-multimodal-embeddings-v1:0
+
+Resources:
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub frag-${EnvName}-instance
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: bedrock
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeChatModels
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub
+                    - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${Profile}
+                    - Profile: !Select [0, !Ref ChatModelProfiles]
+                  - !Sub
+                    - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${Profile}
+                    - Profile: !Select [1, !Ref ChatModelProfiles]
+                  - !Select [0, !Ref ChatModelFoundationArns]
+                  - !Select [1, !Ref ChatModelFoundationArns]
+                  - !Select [2, !Ref ChatModelFoundationArns]
+                  - !Select [3, !Ref ChatModelFoundationArns]
+                  - !Select [4, !Ref ChatModelFoundationArns]
+                  - !Select [5, !Ref ChatModelFoundationArns]
+              - Sid: InvokeEmbeddings
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+        - PolicyName: data
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadCatalogueAndArtifacts
+                Effect: Allow
+                Action: [s3:GetObject]
+                Resource:
+                  - !Sub
+                    - "${Arn}/*"
+                    - Arn: {"Fn::ImportValue": !Sub "frag-${EnvName}-catalogue-bucket-arn"}
+                  - !Sub
+                    - "${Arn}/*"
+                    - Arn: {"Fn::ImportValue": !Sub "frag-${EnvName}-artifacts-bucket-arn"}
+              - Sid: ListBuckets
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  - {"Fn::ImportValue": !Sub "frag-${EnvName}-catalogue-bucket-arn"}
+                  - {"Fn::ImportValue": !Sub "frag-${EnvName}-artifacts-bucket-arn"}
+                  - {"Fn::ImportValue": !Sub "frag-${EnvName}-elements-bucket-arn"}
+              - Sid: ReadWriteElements
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub
+                  - "${Arn}/*"
+                  - Arn: {"Fn::ImportValue": !Sub "frag-${EnvName}-elements-bucket-arn"}
+              - Sid: CheckpointAndChatHistoryTables
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - {"Fn::ImportValue": !Sub "frag-${EnvName}-checkpoint-table-arn"}
+                  - {"Fn::ImportValue": !Sub "frag-${EnvName}-chat-history-table-arn"}
+                  - !Sub
+                    - "${Arn}/index/*"
+                    - Arn: {"Fn::ImportValue": !Sub "frag-${EnvName}-chat-history-table-arn"}
+              - Sid: UsageCounters
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: {"Fn::ImportValue": !Sub "frag-${EnvName}-usage-table-arn"}
+        - PolicyName: platform
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PullImages
+                Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchCheckLayerAvailability
+                Resource: {"Fn::ImportValue": !Sub "frag-${EnvName}-app-repository-arn"}
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: ReadConfig
+                Effect: Allow
+                Action: [ssm:GetParametersByPath, ssm:GetParameters, ssm:GetParameter]
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/frag/${EnvName}/*
+              - Sid: DecryptSecureStrings
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"  # the aws/ssm key's ARN isn't known here; limited to SSM below
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub ssm.${AWS::Region}.amazonaws.com
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub
+                  - "${Arn}:*"
+                  - Arn: {"Fn::ImportValue": !Sub "frag-${EnvName}-log-group-arn"}
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub frag-${EnvName}-instance
+      Roles: [!Ref InstanceRole]
+
+Outputs:
+  InstanceRoleName:
+    Value: !Ref InstanceRole
+    Export:
+      Name: !Sub frag-${EnvName}-instance-role-name
+  InstanceRoleArn:
+    Value: !GetAtt InstanceRole.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-instance-role-arn
+  InstanceProfileArn:
+    Value: !GetAtt InstanceProfile.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-instance-profile-arn

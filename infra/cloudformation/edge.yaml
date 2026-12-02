@@ -1,0 +1,180 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FRAG edge: a CloudFront distribution (free *.cloudfront.net HTTPS certificate, caching
+  off, WebSockets pass through) in front of the instance, a KeyValueStore holding the
+  instance's current public DNS name (or "asleep"), and a viewer-request CloudFront
+  Function that routes to it or serves the "asleep" page. /__wake goes to the wake
+  Lambda. The instance writes its own address into the store, so its changing public IP
+  never needs a distribution update.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  AppPort:
+    Type: Number
+    Default: 8000
+
+Resources:
+  OriginStore:
+    Type: AWS::CloudFront::KeyValueStore
+    Properties:
+      Name: !Sub frag-${EnvName}-origin
+      Comment: key "origin" = the instance's public DNS name, or "asleep"
+
+  OriginFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub frag-${EnvName}-origin-router
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Route to the instance named in the KeyValueStore, or serve the asleep page
+        Runtime: cloudfront-js-2.0
+        KeyValueStoreAssociations:
+          - KeyValueStoreARN: !GetAtt OriginStore.Arn
+      FunctionCode: !Sub
+        - |
+          import cf from 'cloudfront';
+
+          const store = cf.kvs();
+          const PORT = ${Port};
+
+          const PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+            '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+            '<title>FRAG is asleep</title><style>' +
+            ':root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;' +
+            'max-width:30rem;margin:12vh auto;padding:0 1rem}' +
+            'button{font:inherit;padding:.6rem 1.2rem;border-radius:.4rem;cursor:pointer}' +
+            '</style></head><body><h1>The demo is asleep</h1>' +
+            '<p>To keep costs near zero it stops when nobody is using it. ' +
+            'Waking it takes about two minutes.</p>' +
+            '<button id="b">Wake it up</button><p id="s" role="status"></p><script>' +
+            'var b=document.getElementById("b"),s=document.getElementById("s");' +
+            'function poll(){fetch("/",{cache:"no-store"}).then(function(r){' +
+            'if(r.status!==503){location.reload();}else{setTimeout(poll,5000);}})' +
+            '.catch(function(){setTimeout(poll,5000);});}' +
+            'b.onclick=function(){b.disabled=true;s.textContent="Starting...";' +
+            'fetch("/__wake",{method:"POST"}).then(function(r){return r.json();})' +
+            '.then(function(j){if(j.error){s.textContent="Not now: "+j.error+' +
+            '". Try again tomorrow (UTC).";b.disabled=false;}' +
+            'else if(j.state==="stopping"){s.textContent="It is shutting down; try again in a minute.";' +
+            'b.disabled=false;}else{s.textContent="Waking up... this page reloads by itself.";poll();}})' +
+            '.catch(function(){s.textContent="Could not reach the wake service.";b.disabled=false;});};' +
+            'fetch("/__wake").then(function(r){return r.json();}).then(function(j){' +
+            'if(j.state==="pending"||j.state==="running"){b.disabled=true;' +
+            's.textContent="Waking up... this page reloads by itself.";poll();}});' +
+            '</script></body></html>';
+
+          async function handler(event) {
+            const request = event.request;
+            if (request.uri.startsWith('/__wake')) {
+              return request;
+            }
+            let origin = 'asleep';
+            try {
+              origin = await store.get('origin');
+            } catch (e) {
+              // no key yet: treat as asleep
+            }
+            if (!origin || origin === 'asleep') {
+              return {
+                statusCode: 503,
+                statusDescription: 'Service Unavailable',
+                headers: {
+                  'content-type': { value: 'text/html; charset=utf-8' },
+                  'cache-control': { value: 'no-store' },
+                  'retry-after': { value: '120' },
+                },
+                body: PAGE,
+              };
+            }
+            cf.updateRequestOrigin({
+              domainName: origin,
+              originAccessControlConfig: { enabled: false },
+              customOriginConfig: {
+                port: PORT,
+                protocol: 'http',
+                sslProtocols: ['TLSv1.2'],
+              },
+              timeouts: { readTimeout: 60, keepAliveTimeout: 5, connectionTimeout: 5 },
+            });
+            return request;
+          }
+        - Port: !Ref AppPort
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub FRAG ${EnvName}
+        HttpVersion: http2
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          # never contacted: the function always replaces it or answers itself
+          - Id: instance
+            DomainName: placeholder.example.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: http-only
+              HTTPPort: !Ref AppPort
+              OriginReadTimeout: 60
+          - Id: wake
+            DomainName: !Select
+              - 2
+              - !Split ["/", {"Fn::ImportValue": !Sub "frag-${EnvName}-wake-url"}]
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        DefaultCacheBehavior:
+          TargetOriginId: instance
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # Managed-CachingDisabled
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # Managed-AllViewer
+          Compress: true
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt OriginFunction.FunctionARN
+        CacheBehaviors:
+          - PathPattern: /__wake*
+            TargetOriginId: wake
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # AllViewerExceptHostHeader
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  # The instance registers itself (deploy/instance/kvs_origin.sh).
+  InstanceKvsPolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: {"Fn::ImportValue": !Sub "frag-${EnvName}-instance-role-name"}
+      PolicyName: origin-store
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - cloudfront-keyvaluestore:DescribeKeyValueStore
+              - cloudfront-keyvaluestore:GetKey
+              - cloudfront-keyvaluestore:PutKey
+            Resource: !GetAtt OriginStore.Arn
+
+Outputs:
+  DistributionDomain:
+    Description: the app's public host (CHAINLIT_URL is https://<this>)
+    Value: !GetAtt Distribution.DomainName
+    Export:
+      Name: !Sub frag-${EnvName}-distribution-domain
+  DistributionId:
+    Value: !Ref Distribution
+    Export:
+      Name: !Sub frag-${EnvName}-distribution-id
+  OriginStoreArn:
+    Description: FRAG_KVS_ARN
+    Value: !GetAtt OriginStore.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-origin-store-arn

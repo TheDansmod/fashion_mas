@@ -1,0 +1,246 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FRAG compute (billed by the hour while running): one t4g.small (Graviton, AL2023) in
+  the public subnet, with no Elastic IP, running Docker Compose (Qdrant, the MCP
+  server, the Chainlit app). First boot installs Docker, pulls the image from ECR,
+  restores the Qdrant snapshot from S3 and starts the stack; stack creation waits for
+  that to finish (CreationPolicy). Also writes the plain-text configuration the app
+  reads from SSM Parameter Store under /frag/<env>/ (secrets are written separately by
+  infra/scripts/put_secrets.sh). DeploymentMode always-on keeps it running; on-demand
+  adds the idle-shutdown timer (the wake Lambda starts it again).
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  DeploymentMode:
+    Type: String
+    Default: on-demand
+    AllowedValues: [always-on, on-demand]
+  IdleMinutes:
+    Type: Number
+    Default: 30
+    MinValue: 5
+    Description: on-demand - stop after this many minutes without a chat message
+  MaxAwakeHours:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    Description: on-demand - hard cap on one wake
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues: [t4g.small, t4g.medium]
+  RootVolumeGb:
+    Type: Number
+    Default: 12
+    MinValue: 8
+  ImageTag:
+    Type: String
+    Default: latest
+    Description: Tag of the app image in the ECR repository (must exist before create)
+  SnapshotKey:
+    Type: String
+    Default: qdrant/nova_fashion_gen.snapshot.zst
+    Description: Key of the Qdrant snapshot in the artifacts bucket
+  InstanceBundleKey:
+    Type: String
+    Default: instance/bundle.tgz
+    Description: compose.prod.yaml and deploy/instance, uploaded by upload_artifacts.sh
+  PerUserDaily:
+    Type: Number
+    Default: 15
+  GlobalDaily:
+    Type: Number
+    Default: 60
+  ComposeVersion:
+    Type: String
+    Default: v2.40.3
+    Description: Docker Compose plugin release installed on the instance
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: >-
+      Resolved when the stack is created or updated: a newer AMI replaces the
+      instance, which is safe because the data restores from the snapshot.
+
+Resources:
+  # ---- configuration the app reads at start (bootstrap_env.sh) -------------------
+  ChainlitUrl:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/CHAINLIT_URL
+      Type: String
+      Value: !Sub
+        - https://${Domain}
+        - Domain: {"Fn::ImportValue": !Sub "frag-${EnvName}-distribution-domain"}
+  CognitoClientId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/OAUTH_COGNITO_CLIENT_ID
+      Type: String
+      Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-user-pool-client-id"}
+  CognitoDomain:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/OAUTH_COGNITO_DOMAIN
+      Type: String
+      Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-cognito-domain"}
+  CognitoScopes:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/OAUTH_COGNITO_SCOPES
+      Type: String
+      Value: openid email profile
+  ChatHistoryTable:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/CHAT_HISTORY__DYNAMODB_TABLE
+      Type: String
+      Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-chat-history-table"}
+  ChatHistoryBucket:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/CHAT_HISTORY__S3_BUCKET
+      Type: String
+      Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-elements-bucket"}
+  CheckpointTable:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/CHECKPOINTER__DYNAMODB_TABLE
+      Type: String
+      Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-checkpoint-table"}
+  CatalogueBucket:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/CATALOGUE__S3_BUCKET
+      Type: String
+      Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-catalogue-bucket"}
+  UsageTable:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/USAGE_LIMITS__DYNAMODB_TABLE
+      Type: String
+      Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-usage-table"}
+  UsagePerUser:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/USAGE_LIMITS__PER_USER_DAILY
+      Type: String
+      Value: !Ref PerUserDaily
+  UsageGlobal:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/USAGE_LIMITS__GLOBAL_DAILY
+      Type: String
+      Value: !Ref GlobalDaily
+
+  # ---- the instance ---------------------------------------------------------------
+  Instance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - ChainlitUrl
+      - CognitoClientId
+      - CognitoDomain
+      - CognitoScopes
+      - ChatHistoryTable
+      - ChatHistoryBucket
+      - CheckpointTable
+      - CatalogueBucket
+      - UsageTable
+      - UsagePerUser
+      - UsageGlobal
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT40M
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Select [1, !Split ["/", {"Fn::ImportValue": !Sub "frag-${EnvName}-instance-profile-arn"}]]
+      SubnetId: {"Fn::ImportValue": !Sub "frag-${EnvName}-public-subnet-id"}
+      SecurityGroupIds: [{"Fn::ImportValue": !Sub "frag-${EnvName}-app-sg-id"}]
+      InstanceInitiatedShutdownBehavior: stop
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: !Ref RootVolumeGb
+            Encrypted: true
+            DeleteOnTermination: true
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2  # containers read the role credentials through IMDS
+      Tags:
+        - {Key: Name, Value: !Sub "frag-${EnvName}"}
+        - {Key: "frag:env", Value: !Ref EnvName}
+        - {Key: project, Value: frag}
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            # First boot only. Later boots start the stack through systemd.
+            set -euxo pipefail
+            exec > >(tee /var/log/frag-user-data.log) 2>&1
+            signal() { /opt/aws/bin/cfn-signal -e "$1" --stack '${AWS::StackName}' --resource Instance --region '${AWS::Region}'; }
+            trap 'signal 1' ERR
+
+            dnf install -y docker zstd aws-cfn-bootstrap
+            systemctl enable --now docker
+
+            # compose plugin (not in the AL2023 repositories)
+            install -d /usr/local/lib/docker/cli-plugins
+            curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+              'https://github.com/docker/compose/releases/download/${ComposeVersion}/docker-compose-linux-aarch64'
+            chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose
+
+            # 2 GiB of RAM is tight for qdrant + mcp + app
+            if [ ! -f /swapfile ]; then
+              dd if=/dev/zero of=/swapfile bs=1M count=2048
+              chmod 600 /swapfile; mkswap /swapfile
+              echo '/swapfile none swap sw 0 0' >> /etc/fstab
+            fi
+            swapon -a
+
+            install -d /opt/frag /etc/frag /var/lib/frag
+            aws s3 cp --only-show-errors 's3://${Artifacts}/${InstanceBundleKey}' /tmp/bundle.tgz
+            tar -xzf /tmp/bundle.tgz -C /opt/frag
+            cat > /etc/frag/instance.env <<'EOT'
+            FRAG_ENV=${EnvName}
+            FRAG_IMAGE=${RepoUri}:${ImageTag}
+            FRAG_KVS_ARN=${KvsArn}
+            FRAG_LOG_GROUP=${LogGroup}
+            SNAPSHOT_SOURCE=s3://${Artifacts}/${SnapshotKey}
+            DEPLOYMENT_MODE=${DeploymentMode}
+            IDLE_MINUTES=${IdleMinutes}
+            MAX_AWAKE_HOURS=${MaxAwakeHours}
+            EOT
+
+            cp /opt/frag/deploy/instance/systemd/frag-stack.service /etc/systemd/system/
+            cp /opt/frag/deploy/instance/systemd/frag-kvs.service /etc/systemd/system/
+            if [ '${DeploymentMode}' = on-demand ]; then
+              cp /opt/frag/deploy/instance/systemd/frag-idle.service /etc/systemd/system/
+              cp /opt/frag/deploy/instance/systemd/frag-idle.timer /etc/systemd/system/
+            fi
+            systemctl daemon-reload
+            systemctl enable frag-stack.service frag-kvs.service
+            if [ '${DeploymentMode}' = on-demand ]; then systemctl enable frag-idle.timer; fi
+
+            # start_stack.sh logs in to ECR, restores the snapshot and waits for healthy
+            systemctl start frag-stack.service
+            systemctl start frag-kvs.service
+            if [ '${DeploymentMode}' = on-demand ]; then systemctl start frag-idle.timer; fi
+            signal 0
+          - Artifacts: {"Fn::ImportValue": !Sub "frag-${EnvName}-artifacts-bucket"}
+            RepoUri: {"Fn::ImportValue": !Sub "frag-${EnvName}-app-repository-uri"}
+            KvsArn: {"Fn::ImportValue": !Sub "frag-${EnvName}-origin-store-arn"}
+            LogGroup: {"Fn::ImportValue": !Sub "frag-${EnvName}-log-group"}
+
+Outputs:
+  InstanceId:
+    Value: !Ref Instance
+    Export:
+      Name: !Sub frag-${EnvName}-instance-id
+  DeploymentMode:
+    Value: !Ref DeploymentMode

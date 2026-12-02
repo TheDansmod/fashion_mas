@@ -1,9 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   FRAG storage: the Fashion-Gen catalogue bucket (images + metadata Parquet), the
-  Chainlit elements bucket, the LangGraph checkpointer table and the Chainlit
-  chat-history table. All four hold data, so they are Retain: deleting the stack
-  leaves them (and their contents) in place.
+  Chainlit elements bucket, the artifacts bucket (the Qdrant snapshot), the LangGraph
+  checkpointer table, the Chainlit chat-history table and the message-cap table. All of
+  them hold data, so they are Retain: deleting the stack leaves them (and their
+  contents) in place.
 
 Parameters:
   EnvName:
@@ -27,6 +28,16 @@ Parameters:
     Type: String
     Default: chainlit_users
     Description: Must match CHAT_HISTORY__DYNAMODB_TABLE.
+  UsageTableName:
+    Type: String
+    Default: frag-usage
+    Description: Must match USAGE_LIMITS__DYNAMODB_TABLE (daily message caps).
+  ElementsAllowedOrigin:
+    Type: String
+    Default: "*"
+    Description: >-
+      CORS origin for the elements bucket. Set it to the CloudFront domain
+      (https://dxxxx.cloudfront.net) once the edge stack exists.
 
 Resources:
   # Filled by scripts/ingest_fashiongen.py. Needed by both embedding modes.
@@ -54,13 +65,33 @@ Resources:
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
       # Needed if the browser loads elements straight from S3 through signed URLs.
-      # Narrow AllowedOrigins to the app's public domain once it has one.
+      # AllowedOrigins is the app's public domain (ElementsAllowedOrigin) once it has one.
       CorsConfiguration:
         CorsRules:
           - AllowedHeaders: ["*"]
             AllowedMethods: [GET, PUT, POST, DELETE, HEAD]
-            AllowedOrigins: ["*"]
+            AllowedOrigins: [!Ref ElementsAllowedOrigin]
             MaxAge: 3000
+
+  # Holds the Qdrant snapshot that the instance restores on first boot, uploaded by
+  # infra/scripts/upload_snapshot.sh.
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub frag-${EnvName}-artifacts-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 2
 
   CheckpointTable:
     Type: AWS::DynamoDB::Table
@@ -128,6 +159,29 @@ Resources:
       SSESpecification:
         SSEEnabled: false
 
+  # Daily message counters (src/frag/usage.py): pk = user#<id>#<date> | global#<date>.
+  # Items expire through TTL, so the table stays tiny.
+  UsageTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref UsageTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      SSESpecification:
+        SSEEnabled: false
+
 Outputs:
   CatalogueBucketName:
     Description: CATALOGUE__S3_BUCKET
@@ -165,3 +219,21 @@ Outputs:
     Value: !GetAtt ChatHistoryTable.Arn
     Export:
       Name: !Sub frag-${EnvName}-chat-history-table-arn
+  ArtifactsBucketName:
+    Description: S3 bucket for the Qdrant snapshot (SNAPSHOT_SOURCE)
+    Value: !Ref ArtifactsBucket
+    Export:
+      Name: !Sub frag-${EnvName}-artifacts-bucket
+  ArtifactsBucketArn:
+    Value: !GetAtt ArtifactsBucket.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-artifacts-bucket-arn
+  UsageTableName:
+    Description: USAGE_LIMITS__DYNAMODB_TABLE
+    Value: !Ref UsageTable
+    Export:
+      Name: !Sub frag-${EnvName}-usage-table
+  UsageTableArn:
+    Value: !GetAtt UsageTable.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-usage-table-arn

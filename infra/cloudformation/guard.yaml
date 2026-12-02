@@ -1,0 +1,171 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FRAG spend guards that need the instance: the two budget actions (at 100% of the
+  monthly budget: stop the instance, and attach a deny policy for Bedrock and
+  ec2:StartInstances to the instance and wake roles), plus instance alarms (system
+  status check recovery; in on-demand mode a CPU-idle stop as a backstop for the idle
+  timer). The budget itself is in ops.yaml. After an action fires, reverse it by hand
+  (docs/cloudformation.md).
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  DeploymentMode:
+    Type: String
+    Default: on-demand
+    AllowedValues: [always-on, on-demand]
+  ActionThresholdPercent:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: Percent of the monthly budget (actual cost) at which the actions run.
+
+Conditions:
+  OnDemand: !Equals [!Ref DeploymentMode, on-demand]
+
+Resources:
+  # What the budget action attaches. Denying StartInstances stops the wake Lambda (and
+  # anyone else using these roles) from restarting the instance.
+  SpendDenyPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub frag-${EnvName}-spend-deny
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+              - ec2:StartInstances
+            Resource: "*"
+
+  BudgetActionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub frag-${EnvName}-budget-action
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: budgets.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: act
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: StopTheInstance
+                Effect: Allow
+                Action: [ec2:StopInstances]
+                Resource: !Sub
+                  - arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Id}
+                  - Id: {"Fn::ImportValue": !Sub "frag-${EnvName}-instance-id"}
+              - Sid: Describe
+                Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeInstanceStatus]
+                Resource: "*"
+              - Sid: RunTheStopDocument
+                Effect: Allow
+                Action: [ssm:StartAutomationExecution, ssm:GetAutomationExecution]
+                Resource: "*"
+              - Sid: AttachDenyToFragRoles
+                Effect: Allow
+                Action: [iam:AttachRolePolicy, iam:DetachRolePolicy]
+                Resource:
+                  - {"Fn::ImportValue": !Sub "frag-${EnvName}-instance-role-arn"}
+                  - {"Fn::ImportValue": !Sub "frag-${EnvName}-wake-role-arn"}
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN: !Ref SpendDenyPolicy
+
+  StopInstanceAction:
+    Type: AWS::Budgets::BudgetsAction
+    Properties:
+      BudgetName: {"Fn::ImportValue": !Sub "frag-${EnvName}-budget-name"}
+      NotificationType: ACTUAL
+      ActionType: RUN_SSM_DOCUMENTS
+      ActionThreshold:
+        Type: PERCENTAGE
+        Value: !Ref ActionThresholdPercent
+      ApprovalModel: AUTOMATIC
+      ExecutionRoleArn: !GetAtt BudgetActionRole.Arn
+      Definition:
+        SsmActionDefinition:
+          Subtype: STOP_EC2_INSTANCES
+          Region: !Ref AWS::Region
+          InstanceIds: [{"Fn::ImportValue": !Sub "frag-${EnvName}-instance-id"}]
+      Subscribers:
+        - {Type: SNS, Address: {"Fn::ImportValue": !Sub "frag-${EnvName}-alert-topic-arn"}}
+
+  DenySpendAction:
+    Type: AWS::Budgets::BudgetsAction
+    Properties:
+      BudgetName: {"Fn::ImportValue": !Sub "frag-${EnvName}-budget-name"}
+      NotificationType: ACTUAL
+      ActionType: APPLY_IAM_POLICY
+      ActionThreshold:
+        Type: PERCENTAGE
+        Value: !Ref ActionThresholdPercent
+      ApprovalModel: AUTOMATIC
+      ExecutionRoleArn: !GetAtt BudgetActionRole.Arn
+      Definition:
+        IamActionDefinition:
+          PolicyArn: !Ref SpendDenyPolicy
+          Roles:
+            - {"Fn::ImportValue": !Sub "frag-${EnvName}-instance-role-name"}
+            - {"Fn::ImportValue": !Sub "frag-${EnvName}-wake-role-name"}
+      Subscribers:
+        - {Type: SNS, Address: {"Fn::ImportValue": !Sub "frag-${EnvName}-alert-topic-arn"}}
+
+  SystemStatusAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub frag-${EnvName}-system-status
+      AlarmDescription: Recover the instance when the host fails its system status check
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_System
+      Dimensions:
+        - Name: InstanceId
+          Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-instance-id"}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Sub arn:${AWS::Partition}:automate:${AWS::Region}:ec2:recover
+        - {"Fn::ImportValue": !Sub "frag-${EnvName}-alert-topic-arn"}
+
+  # Backstop for the idle timer: the CPU stays under 2% for an hour only if nobody is
+  # using it (or the timer died).
+  IdleStopAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: OnDemand
+    Properties:
+      AlarmName: !Sub frag-${EnvName}-idle-stop
+      AlarmDescription: Stop the instance after an hour under 2% CPU
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: InstanceId
+          Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-instance-id"}
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 12
+      Threshold: 2
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Sub arn:${AWS::Partition}:automate:${AWS::Region}:ec2:stop
+
+Outputs:
+  SpendDenyPolicyArn:
+    Description: attached by the budget action; detach it to reverse the action
+    Value: !Ref SpendDenyPolicy
