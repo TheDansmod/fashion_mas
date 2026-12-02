@@ -47,10 +47,14 @@ jobs:
           push: false
           tags: frag:ci
 
+      # compose checks that env_file exists; on the instance bootstrap_env.sh writes it
+      # from SSM, so CI points the variable at an empty file
       - name: compose.prod.yaml is valid
         env:
           FRAG_IMAGE: frag:ci
-        run: docker compose -f compose.prod.yaml config --quiet
+        run: |
+          touch "$RUNNER_TEMP/frag.env"
+          FRAG_ENV_FILE="$RUNNER_TEMP/frag.env" docker compose -f compose.prod.yaml config --quiet
 
   coverage:
     name: coverage-floor
