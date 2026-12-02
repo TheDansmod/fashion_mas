@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared helpers for infra/scripts/*.sh. Source it; don't run it.
 #
 # Stack layout: one standalone stack per layer, named frag-<env>-<layer>, e.g.
@@ -17,6 +18,7 @@ export AWS_PAGER=""
 FRAG_ENV="${FRAG_ENV:-dev}"
 
 INFRA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck disable=SC2034  # used by the scripts that source this file
 REPO_DIR="$(cd "${INFRA_DIR}/.." && pwd)"
 CFN_DIR="${INFRA_DIR}/cloudformation"
 
