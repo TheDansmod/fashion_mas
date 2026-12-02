@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Create a Chainlit user in the FRAG Cognito pool (sign-up is admin-only).
+# Create an invited Chainlit user in the FRAG Cognito pool (anyone can also sign up
+# themselves on the login page; this skips the email-code step).
 #
 #   infra/scripts/create_user.sh <email>
 #

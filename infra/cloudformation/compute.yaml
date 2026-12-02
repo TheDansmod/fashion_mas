@@ -6,8 +6,10 @@ Description: >-
   restores the Qdrant snapshot from S3 and starts the stack; stack creation waits for
   that to finish (CreationPolicy). Also writes the plain-text configuration the app
   reads from SSM Parameter Store under /frag/<env>/ (secrets are written separately by
-  infra/scripts/put_secrets.sh). DeploymentMode always-on keeps it running; on-demand
-  adds the idle-shutdown timer (the wake Lambda starts it again).
+  infra/scripts/put_secrets.sh). DeploymentMode, IdleMinutes and MaxAwakeHours are SSM
+  parameters that the idle timer reads live, so switching between always-on (never
+  stops itself) and on-demand (stops when idle; the wake Lambda starts it again) is a
+  parameter update that leaves the instance alone.
 
 Parameters:
   EnvName:
@@ -123,6 +125,25 @@ Resources:
       Name: !Sub /frag/${EnvName}/USAGE_LIMITS__DYNAMODB_TABLE
       Type: String
       Value: {"Fn::ImportValue": !Sub "frag-${EnvName}-usage-table"}
+  # Read live by deploy/instance/idle_check.sh, so changing them never touches the instance.
+  ModeParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/DEPLOYMENT_MODE
+      Type: String
+      Value: !Ref DeploymentMode
+  IdleMinutesParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/IDLE_MINUTES
+      Type: String
+      Value: !Ref IdleMinutes
+  MaxAwakeHoursParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /frag/${EnvName}/MAX_AWAKE_HOURS
+      Type: String
+      Value: !Ref MaxAwakeHours
   UsagePerUser:
     Type: AWS::SSM::Parameter
     Properties:
@@ -150,6 +171,9 @@ Resources:
       - CatalogueBucket
       - UsageTable
       - UsagePerUser
+      - ModeParameter
+      - IdleMinutesParameter
+      - MaxAwakeHoursParameter
       - UsageGlobal
     CreationPolicy:
       ResourceSignal:
@@ -212,25 +236,20 @@ Resources:
             FRAG_KVS_ARN=${KvsArn}
             FRAG_LOG_GROUP=${LogGroup}
             SNAPSHOT_SOURCE=s3://${Artifacts}/${SnapshotKey}
-            DEPLOYMENT_MODE=${DeploymentMode}
-            IDLE_MINUTES=${IdleMinutes}
-            MAX_AWAKE_HOURS=${MaxAwakeHours}
             EOT
 
             cp /opt/frag/deploy/instance/systemd/frag-stack.service /etc/systemd/system/
             cp /opt/frag/deploy/instance/systemd/frag-kvs.service /etc/systemd/system/
-            if [ '${DeploymentMode}' = on-demand ]; then
-              cp /opt/frag/deploy/instance/systemd/frag-idle.service /etc/systemd/system/
-              cp /opt/frag/deploy/instance/systemd/frag-idle.timer /etc/systemd/system/
-            fi
+            # the idle timer runs in both modes; the script reads the mode from SSM
+            cp /opt/frag/deploy/instance/systemd/frag-idle.service /etc/systemd/system/
+            cp /opt/frag/deploy/instance/systemd/frag-idle.timer /etc/systemd/system/
             systemctl daemon-reload
-            systemctl enable frag-stack.service frag-kvs.service
-            if [ '${DeploymentMode}' = on-demand ]; then systemctl enable frag-idle.timer; fi
+            systemctl enable frag-stack.service frag-kvs.service frag-idle.timer
 
             # start_stack.sh logs in to ECR, restores the snapshot and waits for healthy
             systemctl start frag-stack.service
             systemctl start frag-kvs.service
-            if [ '${DeploymentMode}' = on-demand ]; then systemctl start frag-idle.timer; fi
+            systemctl start frag-idle.timer
             signal 0
           - Artifacts: {"Fn::ImportValue": !Sub "frag-${EnvName}-artifacts-bucket"}
             RepoUri: {"Fn::ImportValue": !Sub "frag-${EnvName}-app-repository-uri"}

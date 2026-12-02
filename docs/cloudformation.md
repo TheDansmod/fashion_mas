@@ -27,7 +27,7 @@ All stacks are deployed: storage, auth, ops, network, ecr, iam, wake, edge, comp
 | `frag-dev-compute` | `frag-dev` | EC2 `t4g.small` + SSM parameters | Docker Compose (Qdrant, MCP, app); first boot restores the snapshot. No Elastic IP. |
 | `frag-dev-cicd` | GitHub OIDC provider, `frag-dev-deploy`, `frag-dev-cfn-exec` | IAM | Lets only `main` of this repository deploy without stored keys (see `.github/workflows/07-deploy.yml`). Not deployed by the pipeline. |
 | `frag-dev-guard` | budget actions, alarms, deny policy | Budgets, CloudWatch, IAM | At 100% of the budget: stop the instance and deny Bedrock and `ec2:StartInstances` to the instance and wake roles. |
-| `frag-dev-auth` | FRAG user pool | Cognito user pool (Essentials, deletion protection on) | Login for the Chainlit UI. Sign-up is admin-only; `create_user.sh` creates users, with their email as the username. |
+| `frag-dev-auth` | FRAG user pool | Cognito user pool (Essentials, deletion protection on) | Login for the Chainlit UI. Sign-up is open (email plus a code Cognito sends); `create_user.sh` creates invited users, with their email as the username. Spend is bounded by the message caps and the budget actions. |
 | `frag-dev-auth` | hosted-UI domain | Cognito domain (managed login v2) | `<prefix>.auth.us-east-1.amazoncognito.com` |
 | `frag-dev-auth` | `fashion-mas` | Cognito app client | Authorization-code flow with a client secret, scopes `openid email profile`, callback `http://localhost:8000/auth/oauth/aws-cognito/callback`. |
 | `frag-dev-auth` | branding | Cognito managed-login branding | The default login page (required by managed login v2). |

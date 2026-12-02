@@ -41,6 +41,10 @@ x-app-env: &app-env
   TOKEN_USAGE_CSV: ""
   # LangSmith traces carry every base64 image; keep tracing off in the deployment
   LANGSMITH_TRACING: "false"
+  # Chainlit's login "state" cookie lives 3 minutes by default. Signing up takes longer
+  # (the user waits for the emailed code), so the sign-in then failed with "oauth state
+  # does not correspond" and only worked on a second attempt. 30 minutes covers it.
+  CHAINLIT_STATE_COOKIE_LIFETIME: "1800"
 
 services:
   qdrant:

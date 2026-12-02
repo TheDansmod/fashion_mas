@@ -9,8 +9,7 @@
 #   FRAG_IMAGE          the app image, e.g. <acct>.dkr.ecr.us-east-1.amazonaws.com/frag:<sha>
 #   FRAG_KVS_ARN        the CloudFront KeyValueStore holding the origin (edge stack)
 #   SNAPSHOT_SOURCE     s3://<artifacts-bucket>/qdrant/<file>.snapshot[.zst|.gz], or a path
-#   DEPLOYMENT_MODE     always-on | on-demand
-#   IDLE_MINUTES, MAX_AWAKE_HOURS, GRACE_MINUTES   (on-demand mode)
+#   (DEPLOYMENT_MODE, IDLE_MINUTES, MAX_AWAKE_HOURS are SSM parameters, read by idle_check.sh)
 # Every value can also be given in the environment (handy for local tests).
 
 set -euo pipefail

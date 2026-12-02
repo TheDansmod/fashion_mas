@@ -83,14 +83,14 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Upload the instance bundle
-        run: infra/scripts/upload_artifacts.sh bundle
+        run: bash infra/scripts/upload_artifacts.sh bundle
 
       # cicd is deliberately not in this list. Parameters keep their current values.
       - name: Update the stacks
         run: |
           for layer in storage auth ops network ecr iam wake edge compute guard; do
-            infra/scripts/deploy.sh "$layer"
+            bash infra/scripts/deploy.sh "$layer"
           done
 
       - name: Roll the instance and smoke-test
-        run: infra/scripts/roll_instance.sh
+        run: bash infra/scripts/roll_instance.sh

@@ -110,6 +110,43 @@ def test_idle_check_uses_a_short_idle_limit(tmp_path):
     assert out.startswith("stopping: idle for 2 min (limit 1 min)")
 
 
+def _idle_with_ssm(tmp_path, fake_aws, params: dict[str, str], uptime_min=120):
+    """Run idle_check.sh with SSM settings (as on the instance), an idle marker."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(exist_ok=True)
+    output = tmp_path / "ssm.txt"
+    output.write_text(
+        "".join(f"/frag/dev/{name}\t{value}\n" for name, value in params.items())
+    )
+    env = {
+        "PATH": fake_aws["PATH"],
+        "FRAG_INSTANCE_ENV": str(tmp_path / "none.env"),
+        "FRAG_ENV": "dev",
+        "FRAG_RUN_DIR": str(run_dir),
+        "FRAG_NOW": str(NOW),
+        "FRAG_UPTIME_SECONDS": str(uptime_min * 60),
+        "FRAG_DRY_RUN": "1",
+        "FAKE_AWS_OUTPUT": str(output),
+    }
+    return _run(INSTANCE / "idle_check.sh", env=env, check=True).stdout
+
+
+def test_idle_check_never_stops_an_always_on_instance(tmp_path, fake_aws):
+    out = _idle_with_ssm(tmp_path, fake_aws, {"DEPLOYMENT_MODE": "always-on"})
+    assert out.startswith("always-on: not stopping")
+    assert "ssm get-parameters" in fake_aws["log"].read_text()
+
+
+def test_idle_check_takes_its_limits_from_ssm(tmp_path, fake_aws):
+    params = {"DEPLOYMENT_MODE": "on-demand", "IDLE_MINUTES": "200"}
+    # 120 min up and never active: idle 120 min, under the SSM limit of 200
+    out = _idle_with_ssm(tmp_path, fake_aws, params, uptime_min=120)
+    assert out.startswith("awake: last activity 120 min ago")
+    params["IDLE_MINUTES"] = "60"
+    out = _idle_with_ssm(tmp_path, fake_aws, params, uptime_min=120)
+    assert out.startswith("stopping: idle for 120 min (limit 60 min)")
+
+
 # --- bootstrap_env.sh ----------------------------------------------------------------
 
 REQUIRED = {

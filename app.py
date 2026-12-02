@@ -64,6 +64,18 @@ def get_data_layer() -> DynamoDBDataLayer:
     )
 
 
+def _display_name(raw_user_data: dict[str, str], sub: str) -> str:
+    """The username chosen at sign-up, else the email, else the id.
+
+    Cognito's `username` claim is what the person typed when signing up (an invited
+    account's is its email). It is only a label: nothing is keyed on it.
+    """
+    username = raw_user_data.get("username")
+    if username and username != sub:
+        return username
+    return raw_user_data.get("email") or sub
+
+
 @cl.oauth_callback
 def oauth_callback(
     provider_id: str,
@@ -71,7 +83,11 @@ def oauth_callback(
     raw_user_data: dict[str, str],
     default_user: cl.User,
 ) -> cl.User | None:
-    """Identify Cognito users by their `sub` claim, which never changes."""
+    """Identify Cognito users by their `sub` claim, which never changes.
+
+    The `sub` is the internal id (it keys the chat history); the name the UI shows is
+    the username the person chose when signing up.
+    """
     if provider_id != "aws-cognito":
         return default_user
     sub = raw_user_data.get("sub")
@@ -80,6 +96,7 @@ def oauth_callback(
         return None
     return cl.User(
         identifier=sub,
+        display_name=_display_name(raw_user_data, sub),
         metadata={
             "email": raw_user_data.get("email"),
             "provider": provider_id,
