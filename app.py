@@ -33,6 +33,16 @@ load_dotenv()
 # before any request is served, since the OAuth redirect depends on one of them
 chainlit_patches.apply()
 
+# the first message of every chat: what to ask, and what to expect of this demo (the
+# limits come from its small quota and catalogue, not from the architecture)
+START_MESSAGE = (
+    "Ask for recommendations. You can attach images to your messages!\n\n"
+    "**Demo limitations -** replies take 1 to 3 minutes, and the demo catalogue is "
+    "only 10,000 photos (about 2,500 products) with no shoes, bags or accessories. "
+    "These come from the demo's small model quota and catalogue, not from the "
+    "architecture. Open the Readme for details."
+)
+
 # Chainlit's staging folder for uploads, removed at shutdown
 CHAINLIT_FILES_DIR = Path(".files")
 
@@ -173,9 +183,7 @@ def _init_session(thread_id: str) -> None:
 async def start_chat() -> None:
     """A new conversation."""
     _init_session(cl.context.session.thread_id)
-    await cl.Message(
-        content="Ask for recommendations. You can attach images to your messages!"
-    ).send()
+    await cl.Message(content=START_MESSAGE).send()
 
 
 @cl.on_chat_resume

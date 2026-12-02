@@ -290,7 +290,9 @@ async def test_start_chat_creates_an_agent_and_greets(chat_app, parts):
     await chat_app.start_chat()
     assert chat_app.session["thread_id"] == "t-1"
     assert chat_app.session["agent"] is not None
-    assert "recommendations" in _FakeMessage.sent[-1].content
+    first = _FakeMessage.sent[-1].content
+    assert "recommendations" in first
+    assert "Demo limitations -" in first
 
 
 async def test_chat_resume_uses_the_threads_id(chat_app, parts):
