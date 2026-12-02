@@ -1,0 +1,186 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FRAG wake function (on-demand mode): a Lambda behind a function URL that starts the
+  stopped instance, at most MaxWakesPerDay times per UTC day (a counter item in the
+  usage table). CloudFront routes /__wake to it, so the "asleep" page can call it
+  same-origin. It finds the instance by its frag:env tag, so this stack doesn't depend
+  on the compute stack. In always-on mode it is harmless: it only starts a stopped
+  instance.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  MaxWakesPerDay:
+    Type: Number
+    Default: 6
+    MinValue: 1
+
+Resources:
+  WakeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub frag-${EnvName}-wake
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: wake
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: FindInstance
+                Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: "*"  # Describe* has no resource-level permissions
+              - Sid: StartTheFragInstance
+                Effect: Allow
+                Action: ec2:StartInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/frag:env: !Ref EnvName
+              - Sid: WakeCounter
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: {"Fn::ImportValue": !Sub "frag-${EnvName}-usage-table-arn"}
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/frag-${EnvName}-wake:*
+
+  WakeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/frag-${EnvName}-wake
+      RetentionInDays: 14
+
+  WakeFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: WakeLogGroup
+    Properties:
+      FunctionName: !Sub frag-${EnvName}-wake
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt WakeRole.Arn
+      Timeout: 15
+      MemorySize: 128
+      # Reserved concurrency would need 10 unreserved executions left; this account's
+      # total limit is 10. The counter's conditional write is what bounds starts.
+      Environment:
+        Variables:
+          FRAG_ENV: !Ref EnvName
+          USAGE_TABLE: {"Fn::ImportValue": !Sub "frag-${EnvName}-usage-table"}
+          MAX_WAKES_PER_DAY: !Ref MaxWakesPerDay
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import time
+          from datetime import datetime, timezone
+
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ec2 = boto3.client("ec2")
+          ddb = boto3.client("dynamodb")
+          ENV = os.environ["FRAG_ENV"]
+          TABLE = os.environ["USAGE_TABLE"]
+          MAX_WAKES = int(os.environ["MAX_WAKES_PER_DAY"])
+
+
+          def reply(status, body):
+              return {
+                  "statusCode": status,
+                  "headers": {"content-type": "application/json", "cache-control": "no-store"},
+                  "body": json.dumps(body),
+              }
+
+
+          def instance():
+              found = ec2.describe_instances(
+                  Filters=[
+                      {"Name": "tag:frag:env", "Values": [ENV]},
+                      {"Name": "instance-state-name",
+                       "Values": ["pending", "running", "stopping", "stopped"]},
+                  ]
+              )
+              items = [i for r in found["Reservations"] for i in r["Instances"]]
+              return items[0] if items else None
+
+
+          def take_wake():
+              """Count one start against today's cap; False when it is used up."""
+              now = datetime.now(timezone.utc)
+              try:
+                  ddb.update_item(
+                      TableName=TABLE,
+                      Key={"pk": {"S": f"wake#{now:%Y-%m-%d}"}},
+                      UpdateExpression="SET #ttl = if_not_exists(#ttl, :ttl) ADD #n :one",
+                      ConditionExpression="attribute_not_exists(#n) OR #n < :max",
+                      ExpressionAttributeNames={"#n": "n", "#ttl": "ttl"},
+                      ExpressionAttributeValues={
+                          ":one": {"N": "1"},
+                          ":max": {"N": str(MAX_WAKES)},
+                          ":ttl": {"N": str(int(time.time()) + 3 * 86400)},
+                      },
+                  )
+                  return True
+              except ClientError as err:
+                  if err.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                      return False
+                  raise
+
+
+          def handler(event, context):
+              method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
+              inst = instance()
+              if inst is None:
+                  return reply(503, {"state": "missing"})
+              state = inst["State"]["Name"]
+              if method != "POST" or state != "stopped":
+                  return reply(200, {"state": state})
+              if not take_wake():
+                  return reply(429, {"state": state, "error": "daily wake limit reached"})
+              ec2.start_instances(InstanceIds=[inst["InstanceId"]])
+              return reply(200, {"state": "pending"})
+
+  WakeUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt WakeFunction.Arn
+      AuthType: NONE
+
+  WakeUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WakeFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  WakeInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WakeFunction
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  WakeUrl:
+    Value: !GetAtt WakeUrl.FunctionUrl
+    Export:
+      Name: !Sub frag-${EnvName}-wake-url
+  WakeRoleName:
+    Value: !Ref WakeRole
+    Export:
+      Name: !Sub frag-${EnvName}-wake-role-name
+  WakeRoleArn:
+    Value: !GetAtt WakeRole.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-wake-role-arn

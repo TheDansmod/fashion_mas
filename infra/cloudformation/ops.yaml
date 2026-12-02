@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FRAG operations: the monthly cost budget with email alerts, the SNS topic that
+  carries them, and the CloudWatch log group the containers write to. Deployed before
+  any compute, so there is a spend alert before there is anything to spend. The
+  instance alarms and the budget actions that stop spending are in guard.yaml, which
+  needs the instance.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  AlertEmail:
+    Type: String
+    AllowedPattern: "[^@\\s]+@[^@\\s]+\\.[^@\\s]+"
+    Description: Receives budget and alarm emails. AWS sends a confirmation link first.
+  MonthlyLimitUsd:
+    Type: Number
+    Default: 25
+    MinValue: 1
+    Description: Monthly cost budget for the whole account (FRAG is its only workload).
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub frag-${EnvName}-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # Budgets and CloudWatch alarms publish through this policy.
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: BudgetsAndAlarmsPublish
+            Effect: Allow
+            Principal:
+              Service: [budgets.amazonaws.com, cloudwatch.amazonaws.com]
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub frag-${EnvName}-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: SNS, Address: !Ref AlertTopic}
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: SNS, Address: !Ref AlertTopic}
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: SNS, Address: !Ref AlertTopic}
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: SNS, Address: !Ref AlertTopic}
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /frag/${EnvName}/app
+      RetentionInDays: !Ref LogRetentionDays
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+    Export:
+      Name: !Sub frag-${EnvName}-alert-topic-arn
+  BudgetName:
+    Value: !Ref MonthlyBudget
+    Export:
+      Name: !Sub frag-${EnvName}-budget-name
+  LogGroupName:
+    Description: FRAG_LOG_GROUP
+    Value: !Ref AppLogGroup
+    Export:
+      Name: !Sub frag-${EnvName}-log-group
+  LogGroupArn:
+    Value: !GetAtt AppLogGroup.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-log-group-arn

@@ -35,6 +35,8 @@ wheels/
 # later), the generated chainlit.md, and the .files/ upload staging folder
 .chainlit/
 chainlit.md
+# the production welcome page is committed; the Dockerfile copies it in
+!deploy/chainlit/chainlit.md
 .files/
 
 # Generated agent graph diagram

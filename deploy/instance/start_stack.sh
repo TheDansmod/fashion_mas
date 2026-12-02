@@ -9,6 +9,13 @@ export FRAG_IMAGE
 
 bash "${FRAG_HOME}/deploy/instance/bootstrap_env.sh"
 
+# pull needs a fresh ECR token (they last 12 h); best effort, the image may already be local
+registry="${FRAG_IMAGE%%/*}"
+if [[ "$registry" == *.dkr.ecr.*.amazonaws.com ]]; then
+  aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" >/dev/null ||
+    log "ECR login failed; using the local image if there is one"
+fi
+
 mkdir -p "${FRAG_DATA_DIR}/qdrant"
 # the app (uid 10001 in the image) touches the activity marker here
 install -d -m 0755 -o 10001 -g 10001 "$FRAG_RUN_DIR"

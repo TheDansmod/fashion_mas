@@ -1,0 +1,59 @@
+# .github/workflows/05-build-image.yml
+# Build the linux/arm64 (Graviton) app image under QEMU and keep it as a workflow
+# artifact (a `docker save` tarball). No AWS credentials: the push to ECR is a manual
+# step for now (infra/scripts/push_image.sh); Phase 4 replaces it with an OIDC deploy role.
+name: Build arm64 image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["feature/**"]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - uv.lock
+      - app.py
+      - src/**
+      - deploy/chainlit/**
+      - .github/workflows/05-build-image.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build-arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build (linux/arm64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          tags: frag:ci
+          outputs: type=docker,dest=${{ runner.temp }}/frag-arm64.tar
+
+      - name: Compress
+        run: gzip -1 "${{ runner.temp }}/frag-arm64.tar"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frag-arm64-image
+          path: ${{ runner.temp }}/frag-arm64.tar.gz
+          retention-days: 3
+          compression-level: 0

@@ -3,7 +3,8 @@
 #
 #   infra/scripts/deploy.sh [layer] [ParamKey=Value ...] [--dry-run]
 #
-#   layer           storage | auth; omit to deploy all layers in order (storage, auth)
+#   layer           storage | auth | ops | network | ecr | iam | wake | edge | compute |
+#                   guard; omit to deploy all layers in that order
 #   ParamKey=Value  parameter overrides for a single layer; on updates, parameters you
 #                   don't pass keep their current values
 #   --dry-run       create and print the change set(s), then discard them
@@ -56,6 +57,7 @@ deploy_layer() {
   info "creating change set for $stack (current status: $status)"
   out="$(aws cloudformation deploy --template-file "$template" --stack-name "$stack" \
     --no-execute-changeset --no-fail-on-empty-changeset \
+    --capabilities CAPABILITY_NAMED_IAM \
     --tags project=frag "env=$FRAG_ENV" \
     --parameter-overrides "EnvName=$FRAG_ENV" ${params[@]+"${params[@]}"} 2>&1)" \
     || { echo "$out" >&2; die "change set creation failed"; }
