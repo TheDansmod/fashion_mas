@@ -2,7 +2,8 @@
 
 Sign-in is through AWS Cognito, and chat history is kept in DynamoDB and S3 (always
 on, in every mode). Resources are opened once per process at app startup and closed
-at shutdown.
+at shutdown. When USAGE_LIMITS__DYNAMODB_TABLE is set, each message is counted against
+daily per-user and global caps before the agent runs.
 """
 
 import shutil
@@ -22,7 +23,9 @@ from frag.runtime import Resources, open_resources
 from frag.settings import get_settings
 from frag.tokens import track_tokens
 from frag.ui import chainlit_patches
+from frag.ui.activity import touch_activity_marker
 from frag.ui.node_updates import NODE_META
+from frag.usage import admit
 
 # make .env visible to libraries that read os.environ themselves (LangSmith, Chainlit
 # OAuth, boto3, ...); idempotent and never overrides variables that are already set
@@ -113,8 +116,29 @@ async def shutdown() -> None:
     await log.complete()
 
 
+def _mark_activity() -> None:
+    """Tell an on-demand instance's idle timer that the app is in use."""
+    try:
+        touch_activity_marker(get_settings().activity_marker_path)
+    except OSError:
+        # a missing marker only means the instance may sleep early; never fail a chat
+        log.opt(exception=True).warning("Could not update the activity marker.")
+
+
+async def _allow_message() -> bool:
+    """Count the message against the daily caps; tell the user if it is refused."""
+    user = cl.user_session.get("user")
+    refusal = await admit(
+        _app.resources.usage_limiter, user.identifier if user else "anonymous"
+    )
+    if refusal is not None:
+        await cl.Message(content=refusal).send()
+    return refusal is None
+
+
 def _init_session(thread_id: str) -> None:
     """Give the chat session an agent, sharing the process-wide resources."""
+    _mark_activity()
     resources = _app.resources
     agent = FashionAgent(
         llm=resources.llm,
@@ -147,6 +171,9 @@ async def chat_resume(thread: ThreadDict) -> None:
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
     """Run one agent turn, showing each node as a step, then the recommendations."""
+    _mark_activity()
+    if not await _allow_message():
+        return
     agent: FashionAgent = cl.user_session.get("agent")
     thread_id: str = cl.user_session.get("thread_id")
     image_paths = [

@@ -4,7 +4,11 @@ import dataclasses
 from pathlib import Path
 
 import pytest
+from langchain.agents import create_agent
+from langchain.agents.middleware import ToolCallLimitMiddleware
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import tool
 
 from frag.agent.graph import (
     CRITIQUE_PREFIX,
@@ -12,7 +16,7 @@ from frag.agent.graph import (
     missing_item_types,
     offered_item_ids,
 )
-from frag.agent.schemas import RequiredClothes
+from frag.agent.schemas import MatchedImageId, RequiredClothes
 from frag.agent.state import AgentState
 from frag.tools.base import item_to_blocks
 from tests.fakes import (
@@ -21,6 +25,7 @@ from tests.fakes import (
     UNKNOWN_ITEM_ID,
     ChatMockLLM,
     FakeToolsClient,
+    MockAgent,
     fake_item,
     make_create_agent,
 )
@@ -299,3 +304,90 @@ def test_chosen_item_id_from_prose_only_takes_offered_ids():
     )
     assert chosen_item_id(response("Nothing fits."), {101}) is None
     assert chosen_item_id({"messages": []}, {101}) is None
+
+
+# --- search cap and failure isolation -------------------------------------------------
+
+
+async def test_recommender_caps_searches_per_item(make_agent, monkeypatch):
+    factory = make_create_agent()
+    monkeypatch.setattr("frag.agent.graph.create_agent", factory)
+    await _recommend(make_agent(max_searches_per_item=3), "jeans")
+    (limiter,) = factory.kwargs["middleware"]
+    assert isinstance(limiter, ToolCallLimitMiddleware)
+    assert (limiter.tool_name, limiter.run_limit) == ("semantic_search", 3)
+    assert limiter.exit_behavior == "continue"
+
+
+async def test_recommender_skips_an_item_whose_matching_fails(make_agent, monkeypatch):
+    # regression: Bedrock rejected one item's request (over 100 images) and the
+    # exception failed the whole turn
+    _use_agent(monkeypatch, choices={"a": [101], "b": [102]})
+    ainvoke = MockAgent.ainvoke
+
+    async def failing(self, inputs, *args, **kwargs):
+        messages = inputs["messages"]
+        prompt = messages if isinstance(messages, str) else messages[0].content
+        if prompt.rsplit("Description:", 1)[-1].strip() == "a":
+            msg = "Too much media: 101 images > 100"
+            raise ValueError(msg)
+        return await ainvoke(self, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(MockAgent, "ainvoke", failing)
+    update = await _recommend(make_agent(), "a", "b")
+    assert update["recommended_clothes_descriptions"] == [FAKE_ITEMS[102][1]]
+
+
+class _ScriptedModel(GenericFakeChatModel):
+    """Replays scripted AI messages; tool binding is a no-op."""
+
+    def bind_tools(self, _tools, **_kwargs):
+        return self
+
+
+async def test_the_search_cap_stops_a_real_agent_loop():
+    # langchain's real create_agent with the recommender's middleware: a model that
+    # keeps searching gets only `run_limit` searches, then still answers
+    searches = []
+
+    @tool
+    def semantic_search(description: str) -> str:
+        """Search the catalogue."""
+        searches.append(description)
+        return "id 101"
+
+    script = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "semantic_search",
+                    "args": {"description": f"q{i}"},
+                    "id": f"c{i}",
+                }
+            ],
+        )
+        for i in range(7)
+    ]
+    script.append(
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "MatchedImageId", "args": {"image_id": 101}, "id": "final"}
+            ],
+        )
+    )
+    agent = create_agent(
+        model=_ScriptedModel(messages=iter(script)),
+        tools=[semantic_search],
+        response_format=MatchedImageId,
+        middleware=[
+            ToolCallLimitMiddleware(
+                tool_name="semantic_search", run_limit=4, exit_behavior="continue"
+            )
+        ],
+        checkpointer=False,
+    )
+    result = await agent.ainvoke({"messages": "find jeans"})
+    assert searches == ["q0", "q1", "q2", "q3"]
+    assert result["structured_response"] == MatchedImageId(image_id=101)

@@ -149,6 +149,13 @@ Every setting has a default in `src/frag/settings.py`; nested settings use a dou
 underscore (`CHECKPOINTER__BACKEND=dynamodb`). The Bedrock rate limit defaults per model
 to ~90% of the account quota (10 requests/minute for Haiku, 200 for Nova Lite).
 
+**Daily message caps** (chat UI only; off unless a table is set): with
+`USAGE_LIMITS__DYNAMODB_TABLE`, each message is counted against a per-user cap
+(`USAGE_LIMITS__PER_USER_DAILY`, default 15) and a global cap
+(`USAGE_LIMITS__GLOBAL_DAILY`, default 60) in one DynamoDB transaction before the agent
+runs; both reset at 00:00 UTC. If the counter can't be updated, the message is refused,
+so spend stays bounded. The CLI and `frag eval` are never capped.
+
 ### 3. Start the services
 
 ```bash
@@ -224,6 +231,10 @@ uv run ruff check             # every rule enabled; each exception is justified 
 uv run cfn-lint infra/cloudformation/*.yaml
 ```
 
+The offline suite also runs the deployment shell scripts (`deploy/instance/`,
+`infra/scripts/put_secrets.sh`) against a fake `aws` CLI: the idle-shutdown decision, the
+env file written from SSM, and that no secret value ever reaches a command line or log.
+
 Opt-in markers `aws` and `bedrock` cover tests that touch real (and, for Bedrock, billed)
 services. CI (`.github/workflows/04-ci.yml`) runs ruff, the offline suite and cfn-lint on
 every pull request into `main`, with no cloud credentials. For coverage:
@@ -250,14 +261,39 @@ first-time setup order and the workflow.
 
 ---
 
+## Containers
+
+One image (`Dockerfile`: `python:3.13-slim`, uv, non-root, amd64 and arm64) has two
+entry points: the Chainlit app (default) and `frag mcp`. It's built without the `siglip`,
+`local-llm` and `ingest` groups, since the deployment uses Nova embeddings and Bedrock,
+and it never contains `.env` or data (`.dockerignore` is an allow-list).
+`compose.prod.yaml` runs `qdrant -> mcp -> app` with health checks, memory limits and
+CloudWatch logs; only port 8000 is published.
+
+On the instance, `deploy/instance/` holds what systemd runs: `start_stack.sh` (env file
+from SSM Parameter Store, then Qdrant, a first-boot snapshot restore, then the app),
+`kvs_origin.sh` (points CloudFront at the instance, or marks the demo asleep) and, in
+on-demand mode, `idle_check.sh` on a 5-minute timer (stops the instance once the app's
+activity marker is older than the idle limit). Secrets reach SSM only through
+`infra/scripts/put_secrets.sh`, which shows parameter names, never values.
+
+```bash
+podman build -t frag:local .                     # or docker build
+```
+
+---
+
 ## Project layout
 
 ```
-app.py                     Chainlit entry point (UI, auth, chat history, streaming)
+app.py                     Chainlit entry point (UI, auth, chat history, message caps)
+Dockerfile · compose.prod.yaml   the deployment image and stack
+deploy/                    Chainlit config for the image; instance scripts and systemd units
 src/frag/
 ├── settings.py            one Pydantic settings tree, pure and cached
 ├── runtime.py             open_resources(): LLM, checkpointer, catalogue, tools per process
 ├── llm.py · checkpointer.py · logging_setup.py · tokens.py · messages.py · prompts.py
+├── usage.py               daily per-user and global message caps (DynamoDB, fail closed)
 ├── cli.py                 frag chat | eval | mcp
 ├── agent/                 graph.py (nodes + routing), state.py, schemas.py
 ├── catalogue/             S3 store, embedders, Qdrant search, the Catalogue service

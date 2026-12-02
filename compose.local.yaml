@@ -1,0 +1,29 @@
+# Run the production stack on a laptop, against the real AWS resources (S3, DynamoDB,
+# Cognito; Bedrock only when a message is sent). An override of compose.prod.yaml:
+#
+#   podman build -t frag:local .
+#   export FRAG_IMAGE=frag:local FRAG_ENV_FILE=$PWD/.env \
+#     FRAG_DATA_DIR=$HOME/.cache/frag-prod FRAG_RUN_DIR=$HOME/.cache/frag-prod/run \
+#     FRAG_QDRANT_PORT=6343    # if the dev Qdrant already uses 6333
+#   podman compose -p frag-prod -f compose.prod.yaml -f compose.local.yaml up -d qdrant
+#   QDRANT_URL=http://127.0.0.1:6343 SNAPSHOT_SOURCE=<snapshot file> \
+#     FRAG_INSTANCE_ENV=/dev/null bash deploy/instance/restore_qdrant.sh
+#   podman compose -p frag-prod -f compose.prod.yaml -f compose.local.yaml up -d
+#
+# The env file (.env here) supplies the Cognito and chat-history settings and the AWS
+# credentials, at runtime only: nothing is copied into the image. The run directory must
+# be writable by the image's uid 10001 (rootless podman:
+# `podman unshare chown 10001:10001 "$FRAG_RUN_DIR"`).
+
+services:
+  # CloudWatch (awslogs) needs the instance; keep logs local. (A YAML alias can't
+  # follow the !override tag in PyYAML, so the block is repeated.)
+  qdrant:
+    logging: !override
+      driver: json-file
+  mcp:
+    logging: !override
+      driver: json-file
+  app:
+    logging: !override
+      driver: json-file

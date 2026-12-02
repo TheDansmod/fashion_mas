@@ -1,0 +1,17 @@
+# Register this instance as CloudFront's origin once the app answers; mark the demo
+# asleep when the instance stops. Both deployment modes.
+[Unit]
+Description=FRAG CloudFront origin registration
+After=frag-stack.service
+Requires=frag-stack.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/bash /opt/frag/deploy/instance/kvs_origin.sh register
+# runs at shutdown, while the network is still up (ordered after network-online)
+ExecStop=/usr/bin/bash /opt/frag/deploy/instance/kvs_origin.sh deregister
+TimeoutStartSec=1200
+
+[Install]
+WantedBy=multi-user.target

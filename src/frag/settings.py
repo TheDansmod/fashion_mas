@@ -168,6 +168,20 @@ class ChatHistorySettings(_Section):
     s3_bucket: str | None = None
 
 
+class UsageLimitsSettings(_Section):
+    """Daily message caps for the chat UI: per user and across all users.
+
+    Off unless `dynamodb_table` is set (the local default). Counters are keyed by UTC
+    date and expire through DynamoDB TTL. The CLI and `frag eval` are never capped.
+    """
+
+    dynamodb_table: str | None = None
+    per_user_daily: int = Field(default=15, ge=1)
+    global_daily: int = Field(default=60, ge=1)
+    # counters are deleted by DynamoDB TTL this many days after they were created
+    ttl_days: int = Field(default=2, ge=1)
+
+
 class AgentSettings(_Section):
     """Behaviour of the LangGraph agent."""
 
@@ -177,6 +191,10 @@ class AgentSettings(_Section):
     num_recommendation_attempts: int = 3
     # how many times the critique node may send the recommendations back
     max_num_critiques: int = 3
+    # semantic_search calls per item per matching attempt (two attempts at most). Each
+    # search adds up to 6 images to the matcher's context: the cap bounds tokens, time
+    # and Bedrock's limit of 100 images per request
+    max_searches_per_item: int = Field(default=4, ge=1)
     # recommended catalogue images are cached here as <item id>.png (at most one file
     # per item; a missing file is fetched again from the catalogue when needed)
     temp_dir: str = "data/temp_images"
@@ -257,12 +275,17 @@ class Settings(BaseSettings):
     tools: ToolsSettings = Field(default_factory=ToolsSettings)
     checkpointer: CheckpointerSettings = Field(default_factory=CheckpointerSettings)
     chat_history: ChatHistorySettings = Field(default_factory=ChatHistorySettings)
+    usage_limits: UsageLimitsSettings = Field(default_factory=UsageLimitsSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
     evaluation: EvalSettings = Field(default_factory=EvalSettings)
     logging: LogSettings = Field(default_factory=LogSettings)
 
     # local token-usage tracking; None disables it
     token_usage_csv: str | None = "data/token_usage.csv"  # noqa: S105  a file path, not a secret
+    # on-demand deployments: the chat UI touches this file on every chat start, resume
+    # and message, and the instance's idle timer stops the instance once it is old.
+    # None (the default) writes nothing.
+    activity_marker_path: str | None = None
 
     @property
     def collection(self) -> str:
