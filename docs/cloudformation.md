@@ -8,7 +8,7 @@ outputs.
 
 ## What exists (us-east-1)
 
-Deployed so far: storage, auth, ops, network, ecr, iam, wake and edge. Written and linted, not yet deployed: compute and guard (the rows below say what each will create).
+All stacks are deployed: storage, auth, ops, network, ecr, iam, wake, edge, compute, guard and cicd.
 
 | Stack | Resource | Type | Purpose |
 |---|---|---|---|
@@ -25,6 +25,7 @@ Deployed so far: storage, auth, ops, network, ecr, iam, wake and edge. Written a
 | `frag-dev-wake` | `frag-dev-wake` | Lambda + function URL | Starts the stopped instance, at most 6 times per UTC day (counter in `frag-usage`). Public URL, reached through CloudFront at `/__wake`. |
 | `frag-dev-edge` | distribution, KeyValueStore, function | CloudFront | HTTPS `*.cloudfront.net`, caching off, WebSockets pass through. The function routes to the address in the store, or serves the "asleep" page. |
 | `frag-dev-compute` | `frag-dev` | EC2 `t4g.small` + SSM parameters | Docker Compose (Qdrant, MCP, app); first boot restores the snapshot. No Elastic IP. |
+| `frag-dev-cicd` | GitHub OIDC provider, `frag-dev-deploy`, `frag-dev-cfn-exec` | IAM | Lets only `main` of this repository deploy without stored keys (see `.github/workflows/07-deploy.yml`). Not deployed by the pipeline. |
 | `frag-dev-guard` | budget actions, alarms, deny policy | Budgets, CloudWatch, IAM | At 100% of the budget: stop the instance and deny Bedrock and `ec2:StartInstances` to the instance and wake roles. |
 | `frag-dev-auth` | FRAG user pool | Cognito user pool (Essentials, deletion protection on) | Login for the Chainlit UI. Sign-up is admin-only; `create_user.sh` creates users, with their email as the username. |
 | `frag-dev-auth` | hosted-UI domain | Cognito domain (managed login v2) | `<prefix>.auth.us-east-1.amazoncognito.com` |
@@ -56,6 +57,7 @@ active users. Bedrock is billed per call: about $0.035 per chat message with Cla
 | `infra/cloudformation/edge.yaml` | CloudFront distribution, KeyValueStore, routing function |
 | `infra/cloudformation/compute.yaml` | the instance, its first-boot setup, SSM configuration parameters |
 | `infra/cloudformation/guard.yaml` | budget actions and instance alarms |
+| `infra/cloudformation/cicd.yaml` | GitHub OIDC provider, deploy role, CloudFormation service role |
 | `infra/scripts/` | the only supported way to touch AWS resources (below) |
 
 Each layer is its own top-level stack, `frag-$FRAG_ENV-<layer>` (`FRAG_ENV` defaults to
@@ -76,6 +78,8 @@ of resources) and continues only after a typed confirmation. All are safe to re-
 | `write_env_from_stack.sh [--write]` | Prints the `.env` lines from the stack outputs. `--write` merges them, plus the Cognito client secret (never printed), into `.env`, keeping a `.env.bak`. |
 | `create_user.sh <email>` | Admin-creates a Cognito user. Cognito emails them a temporary password. |
 | `upload_artifacts.sh snapshot\|bundle` | Uploads the compressed Qdrant snapshot, or the instance bundle (`compose.prod.yaml` + `deploy/instance`), to the artifacts bucket after a typed confirmation. |
+| `push_image.sh [run-id] [tag]` | Pushes the arm64 image built by `05-build-image.yml` to ECR (manual path; CI pushes on merge). |
+| `roll_instance.sh [--smoke]` | Rolls a running instance onto the newest image and bundle through SSM, then smoke-tests the URL. |
 | `put_secrets.sh` | Copies the Chainlit and Cognito secrets from `.env` into SSM SecureStrings. |
 | `teardown.sh <layer>` | Deletes a layer stack and its resources. Refuses any stack that contains a Retain resource, which today means both layers; it's meant for future stateless layers such as compute. |
 
@@ -151,3 +155,13 @@ instance.
 The always-free pieces (network, iam, ecr while small, wake, edge at demo traffic, ops)
 cost about $0. The instance is the only meaningful cost: about $17/month always-on
 (instance, public IPv4, 12 GB gp3), about $2/month on-demand at ~20 awake hours.
+
+### CI/CD
+
+`04-ci.yml` (ruff, pytest, cfn-lint) and `06-checks.yml` (shellcheck, hadolint, an amd64
+build, compose validation, a coverage floor) run on every pull request. `05-build-image.yml`
+builds the arm64 image on feature branches. `07-deploy.yml` runs on merge to `main`: it
+assumes `frag-dev-deploy` through OIDC, pushes the image, updates the stacks through change
+sets that may not replace or remove anything, rolls the instance and smoke-tests the URL.
+One-off setup: `gh variable set AWS_DEPLOY_ROLE_ARN --body <DeployRoleArn>` and
+`gh variable set AWS_CFN_ROLE_ARN --body <CfnExecRoleArn>` (outputs of `frag-dev-cicd`).

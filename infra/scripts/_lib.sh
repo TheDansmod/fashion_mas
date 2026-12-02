@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared helpers for infra/scripts/*.sh. Source it; don't run it.
 #
 # Stack layout: one standalone stack per layer, named frag-<env>-<layer>, e.g.
@@ -17,13 +18,14 @@ export AWS_PAGER=""
 FRAG_ENV="${FRAG_ENV:-dev}"
 
 INFRA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck disable=SC2034  # used by the scripts that source this file
 REPO_DIR="$(cd "${INFRA_DIR}/.." && pwd)"
 CFN_DIR="${INFRA_DIR}/cloudformation"
 
 # Layers in deployment order. edge precedes compute because the instance needs the
 # KeyValueStore ARN and the CloudFront domain (CHAINLIT_URL); wake precedes edge because
 # CloudFront routes /__wake to it; guard needs the instance, so it is last.
-LAYERS=(storage auth ops network ecr iam wake edge compute guard)
+LAYERS=(storage auth ops network ecr iam wake edge compute guard cicd)
 
 die() { echo "error: $*" >&2; exit 1; }
 info() { echo "==> $*" >&2; }

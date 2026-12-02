@@ -9,6 +9,12 @@
 #                   don't pass keep their current values
 #   --dry-run       create and print the change set(s), then discard them
 #
+# Environment (besides those in _lib.sh):
+#   FRAG_CFN_ROLE_ARN        run the change set as this CloudFormation service role
+#                            (the CI deploy role does; people use their own credentials)
+#   FRAG_FORBID_REPLACEMENT  1 = refuse a change set that replaces or removes a
+#                            resource (set by CI, so a pipeline never does it unseen)
+#
 # For each layer: `aws cloudformation deploy --no-execute-changeset` -> print the
 # change set -> execute only after a typed YES. Re-running with no template or
 # parameter changes is a no-op, so this is also the update command.
@@ -54,12 +60,27 @@ deploy_layer() {
     *) die "$stack is in $status; resolve that first" ;;
   esac
 
+  # parameters you don't pass keep their current values (not the template defaults)
+  local overrides=("EnvName=$FRAG_ENV") key value
+  if [[ "$status" != NONE ]]; then
+    while IFS=$'\t' read -r key value; do
+      [[ -n "$key" && "$key" != EnvName ]] || continue
+      grep -q "^  ${key}:" "$template" || continue  # dropped from the template
+      [[ " ${params[*]-} " == *" ${key}="* ]] && continue  # overridden below
+      overrides+=("${key}=${value}")
+    done < <(aws cloudformation describe-stacks --stack-name "$stack" \
+      --query 'Stacks[0].Parameters[].[ParameterKey,ParameterValue]' --output text)
+  fi
+
+  local role_args=()
+  [[ -z "${FRAG_CFN_ROLE_ARN:-}" ]] || role_args=(--role-arn "$FRAG_CFN_ROLE_ARN")
+
   info "creating change set for $stack (current status: $status)"
   out="$(aws cloudformation deploy --template-file "$template" --stack-name "$stack" \
     --no-execute-changeset --no-fail-on-empty-changeset \
-    --capabilities CAPABILITY_NAMED_IAM \
+    --capabilities CAPABILITY_NAMED_IAM ${role_args[@]+"${role_args[@]}"} \
     --tags project=frag "env=$FRAG_ENV" \
-    --parameter-overrides "EnvName=$FRAG_ENV" ${params[@]+"${params[@]}"} 2>&1)" \
+    --parameter-overrides "${overrides[@]}" ${params[@]+"${params[@]}"} 2>&1)" \
     || { echo "$out" >&2; die "change set creation failed"; }
   arn="$(grep -oE 'arn:aws[a-z-]*:cloudformation:[^ ]*:changeSet/[^ ]*' <<<"$out" | head -1 || true)"
   if [[ -z "$arn" ]]; then
@@ -68,6 +89,17 @@ deploy_layer() {
   fi
 
   show_change_set "$stack" "$arn"
+  if [[ "${FRAG_FORBID_REPLACEMENT:-}" == 1 ]]; then
+    local risky
+    risky="$(aws cloudformation describe-change-set --stack-name "$stack" \
+      --change-set-name "$arn" \
+      --query 'Changes[?ResourceChange.Action==`Remove` || ResourceChange.Replacement==`True` || ResourceChange.Replacement==`Conditional`].ResourceChange.LogicalResourceId' \
+      --output text)"
+    if [[ -n "$risky" ]]; then
+      discard_change_set "$stack" "$arn"
+      die "$stack would replace or remove: $risky. Run deploy.sh by hand and review it."
+    fi
+  fi
   if $dry_run; then
     discard_change_set "$stack" "$arn"
     info "dry run: change set discarded"

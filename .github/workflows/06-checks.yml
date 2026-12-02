@@ -1,0 +1,76 @@
+# .github/workflows/06-checks.yml
+# Free checks for the deployment artifacts (no AWS credentials): shell scripts,
+# Dockerfile, an amd64 image build (no push), the compose file, and the coverage floor.
+# Complements 04-ci.yml (ruff, pytest, cfn-lint); that file is unchanged.
+name: Deployment checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # shellcheck is preinstalled on the runner image
+      - name: shellcheck
+        run: shellcheck --severity=warning deploy/instance/*.sh infra/scripts/*.sh
+
+  dockerfile:
+    name: dockerfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: hadolint
+        run: docker run --rm -i hadolint/hadolint:v2.12.0 hadolint --failure-threshold warning - < Dockerfile
+
+      # a broken image should fail the pull request, not the deploy
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (linux/amd64, not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          tags: frag:ci
+
+      # compose checks that env_file exists; on the instance bootstrap_env.sh writes it
+      # from SSM, so CI points the variable at an empty file
+      - name: compose.prod.yaml is valid
+        env:
+          FRAG_IMAGE: frag:ci
+        run: |
+          touch "$RUNNER_TEMP/frag.env"
+          FRAG_ENV_FILE="$RUNNER_TEMP/frag.env" docker compose -f compose.prod.yaml config --quiet
+
+  coverage:
+    name: coverage-floor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --group local-llm
+
+      # 94% when set (2026-12-02); the floor leaves room for small changes
+      - name: Pytest with a coverage floor
+        run: uv run --locked pytest --cov=src/frag --cov-fail-under=90 -q

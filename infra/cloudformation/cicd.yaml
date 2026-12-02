@@ -1,0 +1,215 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FRAG CI/CD: the GitHub OIDC identity provider and the deploy role the main-branch
+  workflow assumes (no stored AWS keys), plus the CloudFormation service role it passes
+  to change sets. The deploy role can push images, upload the instance bundle, run one
+  command on the FRAG instance and create/execute change sets on frag-<env>-* stacks.
+  This stack is not deployed by the pipeline itself: changing what the pipeline may do
+  is a deliberate human step (infra/scripts/deploy.sh cicd).
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  GitHubRepo:
+    Type: String
+    Default: TheDansmod/fashion_mas
+    Description: owner/name of the repository allowed to deploy
+  GitHubBranch:
+    Type: String
+    Default: main
+    Description: Only this branch can assume the deploy role.
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Set to false if the account already has the GitHub OIDC provider.
+
+Conditions:
+  NewProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: NewProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub frag-${EnvName}-deploy
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:ref:refs/heads/${GitHubBranch}
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PushImages
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: {"Fn::ImportValue": !Sub "frag-${EnvName}-app-repository-arn"}
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: UploadInstanceBundle
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub
+                  - "${Arn}/instance/*"
+                  - Arn: {"Fn::ImportValue": !Sub "frag-${EnvName}-artifacts-bucket-arn"}
+              - Sid: RunOneCommandOnTheInstance
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEqualsIfExists:
+                    ssm:resourceTag/frag:env: !Ref EnvName
+              - Sid: ReadCommandResults
+                Effect: Allow
+                Action:
+                  - ssm:GetCommandInvocation
+                  - ssm:ListCommandInvocations
+                  - ssm:DescribeInstanceInformation
+                  - ec2:DescribeInstances
+                Resource: "*"
+              - Sid: ChangeSetsOnFragStacks
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/frag-${EnvName}-*/*
+              - Sid: TemplateTransform
+                Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/*
+              - Sid: HandOverToTheServiceRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CfnExecRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              - Sid: StackOutputsAndLogsForTheSmokeTest
+                Effect: Allow
+                Action: cloudfront:GetDistribution
+                Resource: "*"
+
+  # What CloudFormation itself uses to create and change FRAG's resources. Broad on the
+  # services FRAG uses, but it can't touch the roles and the provider in this stack.
+  CfnExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub frag-${EnvName}-cfn-exec
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudformation.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: manage-frag-resources
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: FragServices
+                Effect: Allow
+                Action:
+                  - s3:*
+                  - dynamodb:*
+                  - ec2:*
+                  - ecr:*
+                  - lambda:*
+                  - cloudfront:*
+                  - ssm:*
+                  - logs:*
+                  - sns:*
+                  - budgets:*
+                  - cloudwatch:*
+                  - cognito-idp:*
+                Resource: "*"
+              - Sid: FragIamOnly
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:UpdateRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:CreatePolicy
+                  - iam:DeletePolicy
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                  - iam:CreatePolicyVersion
+                  - iam:DeletePolicyVersion
+                  - iam:ListPolicyVersions
+                  - iam:CreateInstanceProfile
+                  - iam:DeleteInstanceProfile
+                  - iam:GetInstanceProfile
+                  - iam:AddRoleToInstanceProfile
+                  - iam:RemoveRoleFromInstanceProfile
+                  - iam:PassRole
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListInstanceProfilesForRole
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/frag-${EnvName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/frag-${EnvName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/frag-${EnvName}-*
+              - Sid: NeverTheCiRolesThemselves
+                Effect: Deny
+                Action: "iam:*"
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/frag-${EnvName}-deploy
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/frag-${EnvName}-cfn-exec
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/*
+
+Outputs:
+  DeployRoleArn:
+    Description: the role-to-assume in .github/workflows/07-deploy.yml
+    Value: !GetAtt DeployRole.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-deploy-role-arn
+  CfnExecRoleArn:
+    Description: FRAG_CFN_ROLE_ARN for deploy.sh in CI
+    Value: !GetAtt CfnExecRole.Arn
+    Export:
+      Name: !Sub frag-${EnvName}-cfn-exec-role-arn

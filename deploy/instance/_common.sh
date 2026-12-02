@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared settings for the instance scripts in deploy/instance/. Source it; don't run it.
 #
 # These scripts run ON the EC2 instance (installed to /opt/frag by the compute stack's
@@ -16,8 +17,10 @@ set -euo pipefail
 
 FRAG_INSTANCE_ENV="${FRAG_INSTANCE_ENV:-/etc/frag/instance.env}"
 if [[ -f "$FRAG_INSTANCE_ENV" ]]; then
-  # shellcheck disable=SC1090  # path is only known at runtime
-  set -a; source "$FRAG_INSTANCE_ENV"; set +a
+  set -a
+  # shellcheck source=/dev/null  # the path is only known at runtime
+  source "$FRAG_INSTANCE_ENV"
+  set +a
 fi
 
 export AWS_REGION="${AWS_REGION:-us-east-1}"

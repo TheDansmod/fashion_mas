@@ -11,9 +11,13 @@
 ARG PYTHON_IMAGE=docker.io/library/python:3.13-slim
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.9
 
+# (the tag is pinned in the ARG default above; hadolint can't see through the variable)
+# hadolint ignore=DL3006
 FROM ${UV_IMAGE} AS uv
 
 # --- build: resolve and install the locked dependencies into /app/.venv ----------------
+# (the tag is pinned in the ARG default above; hadolint can't see through the variable)
+# hadolint ignore=DL3006
 FROM ${PYTHON_IMAGE} AS build
 # extra dependency groups, for a local test image only, e.g.
 #   podman build --build-arg EXTRA_GROUPS="--group local-llm" -t frag:local-ollama .
@@ -44,6 +48,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         --no-editable
 
 # --- runtime -------------------------------------------------------------------------------
+# (the tag is pinned in the ARG default above; hadolint can't see through the variable)
+# hadolint ignore=DL3006
 FROM ${PYTHON_IMAGE} AS runtime
 
 RUN groupadd --system --gid 10001 frag \
