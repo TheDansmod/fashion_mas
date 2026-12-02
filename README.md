@@ -37,7 +37,7 @@ https://github.com/user-attachments/assets/cc40f339-4bd2-4075-aea9-9388405977f5
 | **LLM-as-a-judge evaluation** | 60 curated queries in four groups, scored on visual grounding, item suitability and completeness. Every run is a self-contained, reproducible directory that records completion rate and score. |
 | **Deployed on AWS for a few dollars a month** | CloudFront, one Graviton instance that sleeps when idle and wakes from a button, Bedrock, Cognito, DynamoDB and S3, all from CloudFormation. About **$2/month** on demand (see [Deployed on AWS](#deployed-on-aws)). |
 | **Spend guards** | Per-user and global daily message caps, a monthly budget with email alerts, and budget actions that stop the instance and deny Bedrock if the bill reaches the limit. Open sign-up is safe because of them. |
-| **Infrastructure as code and CI/CD** | Eleven CloudFormation stacks changed only through reviewed change sets. PRs run ruff, 187 offline tests (94% coverage), cfn-lint, shellcheck, hadolint and an image build. A merge to `main` deploys through GitHub OIDC, with no stored AWS keys. |
+| **Infrastructure as code and CI/CD** | Eleven CloudFormation stacks changed only through reviewed change sets. PRs run ruff, 190 offline tests (94% coverage), cfn-lint, shellcheck, hadolint and an image build. A merge to `main` deploys through GitHub OIDC, with no stored AWS keys. |
 
 ---
 
@@ -405,15 +405,64 @@ Figures are estimates from AWS list prices, not from the bill. A long break can 
 about $0.30/month by deleting the `compute` stack (`infra/scripts/teardown.sh compute`)
 and recreating it later.
 
+### What's in the demo catalogue
+
+The deployed demo searches **10,000 photos**, not the full 260,490 (embedding all of them
+with Nova would have cost money, so only a 10k slice was indexed). Several photos show
+the same product, so the 10k photos are only about **2,500 distinct products**. Counts
+below are from the live Qdrant collection and the metadata Parquet:
+
+| Category | Photos | Distinct products | Price range (USD) | Examples |
+|---|---|---|---|---|
+| Tops | 2,606 | 644 | 30 to 4,550 | Black tank top; heathered grey polo |
+| Sweaters (and sweatshirts) | 1,381 | 347 | 125 to 3,570 | Black cardigan; zipped sweatshirt |
+| Jackets and coats | 1,227 | 304 | 90 to 10,090 | Dark olive leather jacket; suede bomber |
+| Pants | 1,186 | 300 | 70 to 4,025 | Navy fatigue trousers |
+| Shirts | 878 | 220 | 150 to 1,450 | Denim shirt; flannel plaid shirt |
+| Shorts | 869 | 217 | 50 to 2,995 | Lounge shorts; chino shorts |
+| Jeans | 657 | 164 | 70 to 2,250 | Coated black jeans; overdyed jeans |
+| Suits and blazers | 329 | 84 | 375 to 6,550 | Tuxedo blazer; two-piece wool suit |
+| Dresses | 318 | 81 | 225 to 9,225 | Fitted tech-suiting dress; panelled dress |
+| Skirts | 266 | 67 | 195 to 2,975 | Tulip skirt; leather-panelled skirt |
+| Hats | 180 | 57 | 65 to 1,380 | Distressed baseball caps |
+| Jumpsuits | 49 | 12 | 340 to 2,200 | Neoprene romper; tuxedo jumpsuit |
+| Ties | 20 | 6 | 170 to 210 | Silk printed tie |
+| Swimwear | 17 | 4 | 165 to 410 | Racerback swim top; bikini bottom |
+| Lingerie | 13 | 3 | 395 to 450 | Crop halter top |
+| Belts and suspenders | 4 | 1 | 1,300 | Fringed leather belt |
+
+What that means for results:
+- **Not in it:** shoes, bags, jewellery, sunglasses, scarves, watches and most
+  accessories. 11 of the 60 evaluation queries ask for such items and can only be
+  partly met.
+- **One season and a designer skew.** Everything is Spring/Summer 2014 from 123
+  designer brands (the most common are Dsquared2, Kenzo, Balmain, Givenchy and
+  Alexander Wang). The median price is $455.
+- **Menswear heavy:** about 69% of the photos are menswear and 31% womenswear, and
+  women's categories such as skirts, dresses and swimwear are small.
+- **Colours:** the descriptions mention black in about half of the photos, white in
+  about a third, then blue, grey, green and red (about 7%). Rare colours or very
+  specific requests often get only the nearest match.
+
 ### Known limitations
 
-- The deployed catalogue has **10,000 items** and **no shoes, bags or accessories**; the
-  60-query evaluation was written for the 260k catalogue and ran against that one.
-- A cold start takes about 1 to 3 minutes, and the instance has 2 GB of RAM (with swap).
-- Claude Haiku 4.5 is limited to 10 requests per minute on this account, so the agent
-  is slow under load; Nova Lite (200 per minute) is the faster option.
-- One instance, one availability zone, no high availability. A chat in progress when the
-  instance stops is lost, and history resumes from DynamoDB.
+- **The catalogue is small and specific** (above): 10,000 photos, about 2,500 products,
+  one season, no shoes or bags. Search quality in the demo is limited by it as much as
+  by the agent, and results are sometimes only an approximate match or fewer items than
+  asked for. The 60-query evaluation ran against the 260k catalogue, so its score does not
+  describe the demo exactly.
+- **It is slow.** A reply usually takes **1 to 3 minutes**: each message makes a dozen or
+  more model calls, and Claude Haiku 4.5 is limited to 10 requests per minute on this
+  account. Nova Lite (200 per minute) is faster and weaker.
+- **Cold start.** After sleeping, waking takes about 1 to 3 minutes (72 seconds measured);
+  a brand-new instance about 3.5 minutes.
+- **Daily limits.** 15 messages per person and 60 in total per UTC day; 6 wakes per day.
+- **A reply in progress is lost if the instance stops**; saved history can be reopened.
+- **Photos and chats are stored** in AWS (DynamoDB, S3) for the history feature. A user's
+  own upload from an old turn is kept only on the instance, so after the instance is
+  replaced, a follow-up that reuses it needs the photo again.
+- **One instance, one availability zone, 2 GB of RAM.** No high availability and no
+  zero-downtime deploys.
 - Billing-based budget actions lag by hours; the message caps are what keep daily spend
   small. Cognito's default email sending allows about 50 emails a day, and the Essentials
   tier has no bot protection.

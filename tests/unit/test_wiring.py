@@ -389,9 +389,25 @@ def test_oauth_callback_identifies_cognito_users_by_sub(chat_app):
     cognito = chat_app.oauth_callback(
         "aws-cognito", "tok", {"sub": "abc", "email": "a@b.c"}, user
     )
-    assert cognito.identifier == "abc"
+    assert cognito.identifier == "abc"  # the internal id keys the history
+    assert cognito.display_name == "a@b.c"  # no username claim: the email
     assert cognito.metadata["email"] == "a@b.c"
     assert cognito.metadata["provider"] == "aws-cognito"
+
+
+@pytest.mark.parametrize(
+    ("claims", "shown"),
+    [
+        ({"sub": "abc", "username": "danish", "email": "a@b.c"}, "danish"),
+        # a username equal to the id (or missing) isn't a name worth showing
+        ({"sub": "abc", "username": "abc", "email": "a@b.c"}, "a@b.c"),
+        ({"sub": "abc"}, "abc"),
+    ],
+)
+def test_the_ui_shows_the_username_not_the_internal_id(chat_app, claims, shown):
+    user = SimpleNamespace(metadata={})
+    result = chat_app.oauth_callback("aws-cognito", "tok", claims, user)
+    assert (result.identifier, result.display_name) == ("abc", shown)
 
 
 def test_the_data_layer_needs_its_settings(chat_app, clean_env, monkeypatch):
