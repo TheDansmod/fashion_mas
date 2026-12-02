@@ -454,6 +454,10 @@ What that means for results:
 - **It is slow.** A reply usually takes **1 to 3 minutes**: each message makes a dozen or
   more model calls, and Claude Haiku 4.5 is limited to 10 requests per minute on this
   account. Nova Lite (200 per minute) is faster and weaker.
+- **Embedding quota.** Each search embeds its query text with Nova Multimodal Embeddings,
+  and this account's quota for it is **20 requests per minute**, shared by every user. It
+  also means the 10k collection was slow to build and a full 260k re-embedding would take
+  days (see the guide).
 - **Cold start.** After sleeping, waking takes about 1 to 3 minutes (72 seconds measured);
   a brand-new instance about 3.5 minutes.
 - **Daily limits.** 15 messages per person and 60 in total per UTC day; 6 wakes per day.

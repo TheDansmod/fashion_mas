@@ -103,7 +103,11 @@ class EmbeddingSettings(_Section):
     nova_model_id: str = "amazon.nova-2-multimodal-embeddings-v1:0"
     # Nova supports 3072, 1024, 384 and 256; the existing collection uses 1024
     nova_dim: int = 1024
-    nova_purpose: str = "GENERIC_INDEX"
+    # The catalogue vectors were built with GENERIC_INDEX. Queries should use the
+    # retrieval purpose: on 80 catalogue products used as queries it found a photo of
+    # the right product in the top 5 about twice as often (35/80 vs 17/80 with
+    # descriptions; 29/80 vs 14/80 with names), and the right category first more often.
+    nova_purpose: str = "GENERIC_RETRIEVAL"
 
 
 class CatalogueSettings(_Section):
